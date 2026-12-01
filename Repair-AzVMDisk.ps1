@@ -17,7 +17,7 @@
     .SYNOPSIS
         Offline Azure VM disk repair and diagnostic script for use on a Hyper-V rescue VM.
         Author: Marcus Ferreira marcus.ferreira[at]microsoft[dot]com
-        Version: 0.9.8
+        Version: 0.9.9
 
     .DESCRIPTION
         Repair-AzVMDisk.ps1 attaches the OS disk of a broken Azure VM to a Hyper-V rescue VM and performs
@@ -188,8 +188,9 @@
 
     .PARAMETER FixAppControlBootPolicy
         Backs up and quarantines (removes) or replaces an enforced App Control for Business (WDAC)
-        policy that is blocking Windows startup (for example, bugcheck 0x6B
-        PROCESS1_INITIALIZATION_FAILED with status 0xC0E90002 blocking ntdll.dll).
+        policy that is blocking Windows startup (for example, STOP 0x6B / 0xC0E90002 on ntdll.dll,
+        0x5A / 0x7B on boot storage or Azure synthetic drivers, 0xC000021A / 0xEF on session-init
+        binaries, or an overly restrictive custom allowlist policy).
 
         Targets matching policy copies across both the Windows OS partition
         (Windows\System32\CodeIntegrity\CiPolicies\Active and legacy SiPolicy.p7b) and, on Gen2
@@ -206,12 +207,19 @@
 
     .PARAMETER AppControlPolicyId
         Sub-option of -FixAppControlBootPolicy. Targets a specific App Control policy GUID
-        instead of auto-detected ntdll.dll blockers.
+        instead of auto-detected boot-blocking policies.
 
     .PARAMETER AppControlPolicyReplacementPath
         Sub-option of -FixAppControlBootPolicy. Replaces the targeted policy with an approved
-        compiled .cip/.p7b binary (same PolicyId, verified not to deny ntdll.dll, and for signed
-        policies with equal-or-higher VersionEx) instead of removing it.
+        compiled .cip/.p7b binary (same PolicyId, verified not to explicitly deny boot-critical
+        binaries/drivers, and for signed policies with equal-or-higher VersionEx) instead of
+        removing it.
+
+    .PARAMETER AllCustomPolicies
+        Sub-option of -FixAppControlBootPolicy. Backs up and quarantines all non-Microsoft-signed
+        custom App Control policies across OS and EFI stores while preserving every
+        Microsoft-signed Windows inbox/platform policy. Useful when a custom allowlist or
+        signer/hash policy implicitly blocks boot without an explicit filename/path deny rule.
 
     .EXAMPLE
         # Show help and available disks without mounting a target
@@ -252,8 +260,8 @@
     .EXAMPLE
         # Check only the boot and RDP areas (faster - the other areas are skipped)
         PS> .\Repair-AzVMDisk.ps1 -DiskNumber 3 -SysCheck -BootOnly -RDPOnly
-        Boot checks include offline App Control blocks of ntdll.dll and matching
-        explicit deny rules in supported compiled policies. No dump is required.
+        Boot checks include offline App Control blocks of boot-critical binaries and
+        drivers across Code Integrity events and compiled policies. No dump is required.
 
     .EXAMPLE
         # Full check, also saved to Repair-AzVMDisk_SysCheck.txt next to the script
@@ -310,9 +318,10 @@
         PS> .\Repair-AzVMDisk.ps1 -DiskNumber 3 -FixAppControlBootPolicy
 
     .EXAMPLE
-        # Target a specific App Control policy GUID, or replace it with an approved policy binary
+        # Target a specific policy GUID, replace it with an approved binary, or quarantine all custom policies
         PS> .\Repair-AzVMDisk.ps1 -DiskNumber 3 -FixAppControlBootPolicy -AppControlPolicyId '{11111111-2222-3333-4444-555555555555}'
         PS> .\Repair-AzVMDisk.ps1 -DiskNumber 3 -FixAppControlBootPolicy -AppControlPolicyReplacementPath C:\Temp\ApprovedPolicy.cip
+        PS> .\Repair-AzVMDisk.ps1 -DiskNumber 3 -FixAppControlBootPolicy -AllCustomPolicies
 
     .EXAMPLE
         # Full Gen1 / BIOS-MBR boot repair on disk 3
@@ -551,10 +560,11 @@ dynamicparam {
     if ($PSBoundParameters.ContainsKey('FixSecureBootCodeIntegrity')) {
         & $addParam 'CodeIntegrityPolicySourcePath' ([string]) 'Repair' ''
     }
-    # -AppControlPolicyId, -AppControlPolicyReplacementPath: sub-options of -FixAppControlBootPolicy
+    # -AppControlPolicyId, -AppControlPolicyReplacementPath, -AllCustomPolicies: sub-options of -FixAppControlBootPolicy
     if ($PSBoundParameters.ContainsKey('FixAppControlBootPolicy')) {
         & $addParam 'AppControlPolicyId' ([string]) 'Repair' ''
         & $addParam 'AppControlPolicyReplacementPath' ([string]) 'Repair' ''
+        & $addParam 'AllCustomPolicies' ([switch]) 'Repair' $null
     }
     # -EspGuid, -EspSlot: sub-options of -FixUefiBootEntry
     if ($PSBoundParameters.ContainsKey('FixUefiBootEntry')) {
@@ -15931,11 +15941,139 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
         [int]$count
     }
 
+    function Get-AppControlBootCriticalTargets {
+        param([string[]]$ExtraBootDrivers = @())
+
+        # Boot-critical images and drivers whose blocking prevents Windows startup or logon.
+        # Non-boot applications (e.g. notepad.exe, powershell.exe, wmic.exe, user apps) are
+        # intentionally excluded so legitimate workload deny rules do not raise false alarms.
+        $kernelList = @(
+            'ntoskrnl.exe', 'hal.dll', 'ci.dll', 'clfs.sys', 'ksecdd.sys', 'cng.sys', 'cng.dll',
+            'bootvid.dll', 'kdcom.dll', 'mcupdate_genuineintel.dll', 'mcupdate_authenticamd.dll',
+            'pshed.dll', 'hvix64.exe', 'hvax64.exe', 'winload.efi', 'winload.exe', 'bootmgfw.efi',
+            'bootmgr.efi', 'win32k.sys', 'win32kbase.sys', 'win32kfull.sys', 'win32kns.sys',
+            'ntdll.dll',
+            'ntfs.sys', 'refs.sys', 'volmgr.sys', 'volmgrx.sys', 'volsnap.sys', 'partmgr.sys',
+            'disk.sys', 'classpnp.sys', 'mountmgr.sys', 'storport.sys', 'stornvme.sys',
+            'storvsc.sys', 'vmbus.sys', 'vmbkmcl.sys', 'vmbusr.sys', 'netvsc.sys', 'ndis.sys',
+            'tcpip.sys', 'fltmgr.sys', 'fvevol.sys', 'rdyboost.sys', 'pci.sys', 'acpi.sys',
+            'acpiex.sys', 'wdf01000.sys', 'wdfldr.sys', 'tpm.sys', 'msisadrv.sys', 'pdc.sys',
+            'spaceport.sys', 'werkernel.sys', 'ahcache.sys', 'fileinfo.sys', 'wof.sys',
+            'lsi_scsi.sys', 'atapi.sys', 'intelide.sys', 'pciide.sys'
+        )
+        $userList = @(
+            'ntdll.dll', 'smss.exe', 'csrss.exe', 'wininit.exe', 'services.exe', 'lsass.exe',
+            'winlogon.exe', 'logonui.exe', 'userinit.exe', 'svchost.exe',
+            'kernel32.dll', 'kernelbase.dll', 'advapi32.dll', 'rpcrt4.dll', 'sechost.dll',
+            'ucrtbase.dll', 'msvcrt.dll', 'winsrv.dll', 'basesrv.dll', 'csrsrv.dll',
+            'samsrv.dll', 'lsasrv.dll', 'crypt32.dll', 'bcrypt.dll', 'ncrypt.dll'
+        )
+
+        $kernelSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($k in $kernelList) { $null = $kernelSet.Add($k) }
+        foreach ($extra in $ExtraBootDrivers) {
+            if (-not [string]::IsNullOrWhiteSpace($extra)) {
+                $leaf = [IO.Path]::GetFileName($extra.Trim())
+                if ($leaf -match '\.(sys|dll|exe|efi)$') { $null = $kernelSet.Add($leaf) }
+            }
+        }
+
+        $userSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($u in $userList) { $null = $userSet.Add($u) }
+
+        $allSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($k in $kernelSet) { $null = $allSet.Add($k) }
+        foreach ($u in $userSet) { $null = $allSet.Add($u) }
+
+        [PSCustomObject]@{
+            KernelTargets = $kernelSet
+            UserTargets   = $userSet
+            AllTargets    = $allSet
+        }
+    }
+
+    function Get-OfflineAppControlBootDriverNames {
+        param([string]$WindowsDrive)
+
+        $drivers = [Collections.Generic.List[string]]::new()
+        if ([string]::IsNullOrWhiteSpace($WindowsDrive)) { return @() }
+        $sysHive = Join-Path $WindowsDrive 'Windows\System32\config\SYSTEM'
+        if (-not (Test-Path -LiteralPath $sysHive -PathType Leaf -ErrorAction SilentlyContinue)) { return @() }
+        if (-not (Get-Command Invoke-WithHive -ErrorAction SilentlyContinue)) { return @() }
+
+        $savedWin = $script:WinDriveLetter
+        try {
+            if (-not $script:WinDriveLetter) { $script:WinDriveLetter = $WindowsDrive }
+            Invoke-WithHive 'SYSTEM' {
+                $svcRoot = "$(Get-SystemRootPath)\Services"
+                if (-not (Test-Path -LiteralPath $svcRoot)) { return }
+                foreach ($svc in (Get-ChildItem -LiteralPath $svcRoot -ErrorAction SilentlyContinue)) {
+                    $props = Get-ItemProperty -LiteralPath $svc.PSPath -ErrorAction SilentlyContinue
+                    if ($null -eq $props) { continue }
+                    $start = $props.Start
+                    $type = $props.Type
+                    # Boot-start (0) and System-start (1) kernel/filesystem drivers (Type 1 or 2).
+                    if ($start -notin @(0, 1)) { continue }
+                    if ($null -ne $type -and $type -notin @(1, 2)) { continue }
+                    $img = [string]$props.ImagePath
+                    $leaf = ''
+                    if (-not [string]::IsNullOrWhiteSpace($img)) {
+                        $clean = $img.Trim().Trim('"') -replace '\s.*$', ''
+                        $leaf = [IO.Path]::GetFileName($clean)
+                    }
+                    if (-not $leaf -and $svc.PSChildName) {
+                        $leaf = "$($svc.PSChildName).sys"
+                    }
+                    if ($leaf -match '\.(sys|dll|exe|efi)$') {
+                        $drivers.Add($leaf)
+                    }
+                }
+            }
+        }
+        catch {
+            Write-Verbose "Could not enumerate offline Boot/System drivers for App Control scan: $($_.Exception.Message)"
+        }
+        finally {
+            $script:WinDriveLetter = $savedWin
+        }
+        return @($drivers | Select-Object -Unique)
+    }
+
+    function Test-AppControlBootPathDeny {
+        param(
+            [string]$RulePath,
+            [bool]$IsKernel,
+            [bool]$IsUser,
+            $BootTargets
+        )
+
+        if ([string]::IsNullOrWhiteSpace($RulePath)) { return '' }
+        $norm = ($RulePath.Trim() -replace '/', '\')
+        if ($norm -match '^(?:\*|%OSDRIVE%\\\*|%WINDIR%\\\*|(?:[A-Za-z]:)?\\\*|(?:[A-Za-z]:|%OSDRIVE%)\\Windows\\\*|(?:%WINDIR%|(?:[A-Za-z]:|%OSDRIVE%)\\Windows)\\System32\\\*)$') {
+            return $norm
+        }
+        if ($IsKernel -and $norm -match '^(?:%WINDIR%|(?:[A-Za-z]:|%OSDRIVE%)\\Windows)\\System32\\drivers\\\*$') {
+            return $norm
+        }
+        if ($norm -match '^(?:%WINDIR%|(?:[A-Za-z]:|%OSDRIVE%)\\Windows)\\System32\\(?:drivers\\)?([^\\*?]+)$') {
+            $leaf = $Matches[1]
+            if (($IsKernel -and $BootTargets.KernelTargets.Contains($leaf)) -or
+                ($IsUser -and $BootTargets.UserTargets.Contains($leaf))) {
+                return $leaf
+            }
+        }
+        return ''
+    }
+
     function Get-OfflineAppControlBootPolicy {
-        param([IO.FileInfo]$File)
+        param(
+            [IO.FileInfo]$File,
+            $BootTargets = $null
+        )
 
         # Inspect the compiled FileRules and signing scenarios, not strings found in the blob.
         # The disk copy cannot establish what firmware or Code Integrity actually activated.
+        if (-not $BootTargets) { $BootTargets = Get-AppControlBootCriticalTargets }
         if ($File.Length -gt 8MB -or $File.Length -lt 4) { throw 'Unsupported policy size.' }
         $bytes = [IO.File]::ReadAllBytes($File.FullName)
         $isSigned = $false
@@ -16016,9 +16154,9 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
                 $minimum = $reader.ReadUInt64()
                 $hashLength = $reader.ReadUInt32()
                 Skip-AppControlPolicyBytes $reader ([long]$hashLength + ((4 - ($hashLength % 4)) % 4))
-                # A deny with only MinimumFileVersion denies older versions. The all-ones value covers every real ntdll version.
+                # A deny with only MinimumFileVersion denies older versions; UInt64.MaxValue covers all versions.
                 if ($type -eq 0 -and $hashLength -eq 0 -and $minimum -eq [uint64]::MaxValue -and
-                    ($name -eq 'ntdll.dll' -or -not $name)) {
+                    (-not $name -or $BootTargets.AllTargets.Contains($name))) {
                     $candidates[$i] = $name
                 }
             }
@@ -16034,7 +16172,9 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
             for ($i = 0; $i -lt 2; $i++) {
                 Skip-AppControlPolicyBytes $reader (4 * (Read-AppControlPolicyCount $reader))
             }
-            $applicable = [Collections.Generic.HashSet[int]]::new()
+            $applicableKernel = [Collections.Generic.HashSet[int]]::new()
+            $applicableUser = [Collections.Generic.HashSet[int]]::new()
+            $umciEnabled = [bool]($flags -band 4)
             for ($i = 0; $i -lt $scenarioCount; $i++) {
                 $scenario = $reader.ReadUInt32()
                 Skip-AppControlPolicyBytes $reader (4 * (Read-AppControlPolicyCount $reader) + 4)
@@ -16051,8 +16191,10 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
                     for ($j = 0; $j -lt $count; $j++) {
                         $index = $reader.ReadUInt32()
                         if ($index -ge $ruleCount) { throw 'Invalid signing-scenario file-rule reference.' }
-                        if ($group -eq 0 -and ($scenario -eq 12 -or ($scenario -eq 131 -and ($flags -band 4)))) {
-                            $null = $applicable.Add([int]$index)
+                        if ($group -eq 0) {
+                            # Scenario 131 (0x83) = Kernel Mode (always active); Scenario 12 (0x0C) = User Mode (active with Enabled:UMCI).
+                            if ($scenario -eq 131) { $null = $applicableKernel.Add([int]$index) }
+                            elseif ($scenario -eq 12 -and $umciEnabled) { $null = $applicableUser.Add([int]$index) }
                         }
                     }
                 }
@@ -16105,29 +16247,45 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
             $policyId = [guid]::new($reader.ReadBytes(16))
             $baseId = [guid]::new($reader.ReadBytes(16))
             Skip-AppControlPolicyBytes $reader (4 * (Read-AppControlPolicyCount $reader))
-            $matchesNtdll = $false
+            $blockedTargets = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
             if ($format -ge 7 -and $reader.ReadUInt32() -ne 7) { throw 'Missing policy path block.' }
             for ($i = 0; $i -lt $ruleCount; $i++) {
                 $path = if ($format -ge 7) { Read-AppControlPolicyString $reader } else { '' }
-                if (-not $candidates.ContainsKey($i) -or -not $applicable.Contains($i)) { continue }
-                if (($candidates[$i] -and -not $path) -or $path -eq '%WINDIR%\System32\ntdll.dll') {
-                    $matchesNtdll = $true
+                if (-not $candidates.ContainsKey($i)) { continue }
+                $inKernel = $applicableKernel.Contains($i)
+                $inUser = $applicableUser.Contains($i)
+                if (-not $inKernel -and -not $inUser) { continue }
+                $candName = [string]$candidates[$i]
+                if ($candName -and -not $path) {
+                    if (($inKernel -and $BootTargets.KernelTargets.Contains($candName)) -or
+                        ($inUser -and $BootTargets.UserTargets.Contains($candName))) {
+                        $null = $blockedTargets.Add($candName)
+                    }
+                }
+                elseif ($path) {
+                    $matchedPathTarget = Test-AppControlBootPathDeny -RulePath $path -IsKernel $inKernel -IsUser $inUser -BootTargets $BootTargets
+                    if ($matchedPathTarget) {
+                        $null = $blockedTargets.Add($matchedPathTarget)
+                    }
                 }
             }
             if ($reader.ReadUInt32() -ne ([Math]::Min($format + 1, 8))) { throw 'Missing policy end or app-settings block.' }
 
+            $blockedList = @($blockedTargets | Sort-Object)
             [PSCustomObject]@{
-                Id                = $policyId.ToString('B')
-                Name              = $policyName
-                Version           = $policyVersion
-                Flags             = $flags
-                Audit             = [bool]($flags -band 0x10000)
-                AllowUnsigned     = [bool]($flags -band 0x80000)
-                IsSigned          = $isSigned
-                IsMicrosoftSigned = $isMicrosoftSigned
-                SignerSubjects    = $signerSubjects
-                IsBase            = ($policyId -eq $baseId)
-                DeniesNtdll       = $matchesNtdll
+                Id                 = $policyId.ToString('B')
+                Name               = $policyName
+                Version            = $policyVersion
+                Flags              = $flags
+                Audit              = [bool]($flags -band 0x10000)
+                AllowUnsigned      = [bool]($flags -band 0x80000)
+                IsSigned           = $isSigned
+                IsMicrosoftSigned  = $isMicrosoftSigned
+                SignerSubjects     = $signerSubjects
+                IsBase             = ($policyId -eq $baseId)
+                BlockedBootTargets = $blockedList
+                BlocksBoot         = ($blockedList.Count -gt 0)
+                DeniesNtdll        = $blockedTargets.Contains('ntdll.dll')
             }
         }
         finally {
@@ -16140,9 +16298,14 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
             [string]$WindowsDrive,
             [string]$BootDrive,
             [int]$Generation,
-            [switch]$IncludeEspStaging
+            [switch]$IncludeEspStaging,
+            $BootTargets = $null
         )
 
+        if (-not $BootTargets) {
+            $extraDrivers = Get-OfflineAppControlBootDriverNames -WindowsDrive $WindowsDrive
+            $BootTargets = Get-AppControlBootCriticalTargets -ExtraBootDrivers $extraDrivers
+        }
         $warnings = [Collections.Generic.List[string]]::new()
         $entries = [Collections.Generic.List[object]]::new()
         $stores = [Collections.Generic.List[object]]::new()
@@ -16197,7 +16360,7 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
             try {
                 if ($file.Length -gt 8MB) { throw 'Unsupported policy size.' }
                 $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
-                $policy = Get-OfflineAppControlBootPolicy $file
+                $policy = Get-OfflineAppControlBootPolicy -File $file -BootTargets $BootTargets
             }
             catch {
                 $parseError = $_.Exception.Message
@@ -16221,12 +16384,18 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
             Items        = @($parsed)
             Warnings     = @($warnings)
             EspInspected = $espInspected
+            BootTargets  = $BootTargets
         }
     }
 
-    function Get-OfflineAppControlBootFindings {
-        param([string]$WindowsDrive, [string]$BootDrive, [int]$Generation)
+    function Get-OfflineAppControlBootEvents {
+        param(
+            [string]$WindowsDrive,
+            $BootTargets
+        )
 
+        $events = [Collections.Generic.List[object]]::new()
+        $warning = ''
         $eventLog = Join-Path $WindowsDrive 'Windows\System32\winevt\Logs\Microsoft-Windows-CodeIntegrity%4Operational.evtx'
         try {
             if (Test-Path -LiteralPath $eventLog -PathType Leaf -ErrorAction Stop) {
@@ -16240,31 +16409,68 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
                         if ($data -is [Xml.XmlElement]) { $fields[$data.GetAttribute('Name')] = $data.InnerText }
                     }
                     $image = if ($fields.FileName) { $fields.FileName } else { $fields.FilePath }
-                    if ($image -notmatch '^(?:\\SystemRoot\\|(?:[A-Z]:|\\Device\\HarddiskVolume\d+)\\Windows\\)System32\\ntdll\.dll$') { continue }
-                    $policy = ''
+                    if ($image -notmatch '^(?:\\SystemRoot\\|(?:[A-Za-z]:|\\Device\\HarddiskVolume\d+)\\Windows\\)System32\\(?:drivers\\)?([^\\]+)$') { continue }
+                    $leaf = $Matches[1]
+                    if (-not $BootTargets.AllTargets.Contains($leaf)) { continue }
                     $id = [guid]::Empty
-                    if ([guid]::TryParse([string]$fields.PolicyId, [ref]$id)) { $policy = " policy $($id.ToString('B'));" }
-                    $key = "$($eventRecord.Id):$policy"
+                    $policyIdStr = if ([guid]::TryParse([string]$fields.PolicyId, [ref]$id)) { $id.ToString('B') } else { '' }
+                    $key = "$($eventRecord.Id):$($leaf.ToLowerInvariant()):$policyIdStr"
                     if ($reported.ContainsKey($key)) { continue }
                     $reported[$key] = $true
-                    $when = $eventRecord.TimeCreated.ToUniversalTime().ToString('u')
-                    if ($eventRecord.Id -eq 3077) {
-                        $evFix = if ($id -ne [guid]::Empty) { "-FixAppControlBootPolicy -AppControlPolicyId $($id.ToString('B'))" } else { '-FixAppControlBootPolicy' }
-                        [PSCustomObject]@{ Severity = 'CRIT'; Message = "Guest Code Integrity recorded an enforced block of ntdll.dll (event 3077;$policy $when). Correlate with the failed boot."; Fix = $evFix }
-                    }
-                    else {
-                        [PSCustomObject]@{ Severity = 'INFO'; Message = "Guest Code Integrity recorded an audit-only match for ntdll.dll (event 3076;$policy $when); no block recorded by this event."; Fix = '' }
-                    }
+                    $events.Add([PSCustomObject]@{
+                        EventId   = $eventRecord.Id
+                        ImageLeaf = $leaf
+                        ImagePath = $image
+                        PolicyId  = $policyIdStr
+                        WhenUtc   = $eventRecord.TimeCreated.ToUniversalTime().ToString('u')
+                    })
                 }
             }
         }
         catch {
             if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') {
-                [PSCustomObject]@{ Severity = 'WARN'; Message = "Guest Code Integrity event check incomplete: $($_.Exception.Message)"; Fix = '' }
+                $warning = "Guest Code Integrity event check incomplete: $($_.Exception.Message)"
+            }
+        }
+        [PSCustomObject]@{ Events = @($events); Warning = $warning }
+    }
+
+    function Format-AppControlTargetSummary {
+        param([string[]]$Targets)
+        $list = @($Targets | Where-Object { $_ } | Select-Object -Unique)
+        if ($list.Count -le 6) { return ($list -join ', ') }
+        return (($list | Select-Object -First 6) -join ', ') + " (+$($list.Count - 6) more)"
+    }
+
+    function Get-OfflineAppControlBootFindings {
+        param(
+            [string]$WindowsDrive,
+            [string]$BootDrive,
+            [int]$Generation,
+            $BootTargets = $null
+        )
+
+        if (-not $BootTargets) {
+            $extraDrivers = Get-OfflineAppControlBootDriverNames -WindowsDrive $WindowsDrive
+            $BootTargets = Get-AppControlBootCriticalTargets -ExtraBootDrivers $extraDrivers
+        }
+
+        $evResult = Get-OfflineAppControlBootEvents -WindowsDrive $WindowsDrive -BootTargets $BootTargets
+        if ($evResult.Warning) {
+            [PSCustomObject]@{ Severity = 'WARN'; Message = $evResult.Warning; Fix = '' }
+        }
+        foreach ($ev in $evResult.Events) {
+            $polText = if ($ev.PolicyId) { " policy $($ev.PolicyId);" } else { '' }
+            if ($ev.EventId -eq 3077) {
+                $evFix = if ($ev.PolicyId) { "-FixAppControlBootPolicy -AppControlPolicyId $($ev.PolicyId)" } else { '-FixAppControlBootPolicy' }
+                [PSCustomObject]@{ Severity = 'CRIT'; Message = "Guest Code Integrity recorded an enforced block of boot-critical image $($ev.ImageLeaf) (event 3077;$polText $($ev.WhenUtc)). Correlate with the failed boot."; Fix = $evFix }
+            }
+            else {
+                [PSCustomObject]@{ Severity = 'INFO'; Message = "Guest Code Integrity recorded an audit-only match for boot-critical image $($ev.ImageLeaf) (event 3076;$polText $($ev.WhenUtc)); no block recorded by this event."; Fix = '' }
             }
         }
 
-        $inventory = Get-OfflineAppControlPolicyInventory -WindowsDrive $WindowsDrive -BootDrive $BootDrive -Generation $Generation
+        $inventory = Get-OfflineAppControlPolicyInventory -WindowsDrive $WindowsDrive -BootDrive $BootDrive -Generation $Generation -BootTargets $BootTargets
         foreach ($warn in $inventory.Warnings) {
             [PSCustomObject]@{ Severity = 'WARN'; Message = $warn; Fix = '' }
         }
@@ -16281,34 +16487,58 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
         }
         foreach ($entry in $byHash.Values) {
             $policy = $entry.Policy
-            if (-not $policy.DeniesNtdll) { continue }
             $label = if ($policy.Name) { "$($policy.Name) ($($policy.Id))" } else { $policy.Id }
             $paths = $entry.Paths -join '; '
-            if ($policy.Audit -or -not $policy.IsBase) {
-                $mode = if ($policy.Audit) { 'Audit-only' } else { 'Supplemental' }
-                [PSCustomObject]@{ Severity = 'INFO'; Message = "$mode policy $label contains a deny rule for ntdll.dll in a boot signing scenario. Not proof of a boot block. Files: $paths"; Fix = '' }
-            }
-            else {
-                $signedNote = if ($policy.IsSigned -and -not $policy.AllowUnsigned) { ' [Signed / UEFI tamper-protected]' } else { '' }
-                $fixCmd = if ($policy.IsSigned -and -not $policy.AllowUnsigned) {
-                    '-FixAppControlBootPolicy -AppControlPolicyReplacementPath <approved-policy.cip>'
+            $signedNote = if ($policy.IsSigned -and -not $policy.AllowUnsigned) { ' [Signed / UEFI tamper-protected]' } else { '' }
+
+            if ($policy.BlocksBoot) {
+                $targetsText = Format-AppControlTargetSummary -Targets $policy.BlockedBootTargets
+                if ($policy.Audit -or -not $policy.IsBase) {
+                    $mode = if ($policy.Audit) { 'Audit-only' } else { 'Supplemental' }
+                    [PSCustomObject]@{ Severity = 'INFO'; Message = "$mode policy $label contains a deny rule targeting boot-critical binary/driver(s) ($targetsText). Not proof of a boot block. Files: $paths"; Fix = '' }
+                }
+                elseif ($policy.IsMicrosoftSigned) {
+                    [PSCustomObject]@{ Severity = 'WARN'; Message = "Windows-managed policy $label denies boot/system driver(s) ($targetsText). Do not delete inbox policies; review or disable the blocked driver instead. Files: $paths"; Fix = '' }
                 }
                 else {
-                    '-FixAppControlBootPolicy'
+                    $fixCmd = if ($policy.IsSigned -and -not $policy.AllowUnsigned) {
+                        '-FixAppControlBootPolicy -AppControlPolicyReplacementPath <approved-policy.cip>'
+                    }
+                    else {
+                        '-FixAppControlBootPolicy'
+                    }
+                    [PSCustomObject]@{ Severity = 'CRIT'; Message = "Enforced-mode policy $label$signedNote explicitly denies boot-critical binary/driver(s) ($targetsText). Likely cause of early boot failure (for example STOP 0x6B / 0xC0E90002, 0x5A, 0x7B, or 0xC000021A) if active; activation not verified offline. Review with the policy owner. Files: $paths"; Fix = $fixCmd }
                 }
-                [PSCustomObject]@{ Severity = 'CRIT'; Message = "Enforced-mode policy $label$signedNote explicitly denies ntdll.dll in a boot signing scenario. Likely cause of PROCESS1_INITIALIZATION_FAILED (0x6B) if this policy was loaded; activation not verified offline. Review with the policy owner. Files: $paths"; Fix = $fixCmd }
+            }
+            elseif (-not $policy.IsMicrosoftSigned -and $policy.IsBase -and -not $policy.Audit) {
+                $fixCmd = if ($policy.IsSigned -and -not $policy.AllowUnsigned) {
+                    "-FixAppControlBootPolicy -AppControlPolicyReplacementPath <approved-policy.cip>"
+                }
+                else {
+                    "-FixAppControlBootPolicy -AppControlPolicyId $($policy.Id)"
+                }
+                [PSCustomObject]@{ Severity = 'WARN'; Message = "Custom enforced App Control base policy $label$signedNote is active on disk. Even without an explicit boot-file deny rule, an overly restrictive allowlist or signer/hash deny can block boot drivers or system binaries. Files: $paths"; Fix = $fixCmd }
             }
         }
-        [PSCustomObject]@{ Severity = 'INFO'; Message = 'Offline policy scan covers explicit all-version ntdll.dll denies in supported compiled formats. It does not evaluate signer, hash, version-scoped, or implicit denies.'; Fix = '' }
+        [PSCustomObject]@{ Severity = 'INFO'; Message = 'Offline App Control scan checks Code Integrity boot-block events (3076/3077), explicit denies of boot-critical binaries/drivers (including guest Boot/System drivers), and custom enforced base policies; non-boot app denies are ignored.'; Fix = '' }
     }
 
     function FixAppControlBootPolicy {
         param(
             [string]$PolicyId = '',
-            [string]$ReplacementPath = ''
+            [string]$ReplacementPath = '',
+            [switch]$AllCustomPolicies
         )
 
         Write-Host "`n========== Fix App Control Boot Policy ==========" -ForegroundColor Cyan
+
+        if ($AllCustomPolicies -and -not [string]::IsNullOrWhiteSpace($ReplacementPath)) {
+            Write-Error 'Parameters -AllCustomPolicies and -AppControlPolicyReplacementPath cannot be used together.'
+            return
+        }
+
+        $extraDrivers = Get-OfflineAppControlBootDriverNames -WindowsDrive $script:WinDriveLetter
+        $bootTargets = Get-AppControlBootCriticalTargets -ExtraBootDrivers $extraDrivers
 
         $targetGuid = [guid]::Empty
         if (-not [string]::IsNullOrWhiteSpace($PolicyId)) {
@@ -16328,15 +16558,16 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
             }
             $replacementFile = Get-Item -LiteralPath $ReplacementPath -Force -ErrorAction Stop
             try {
-                $replacementPolicy = Get-OfflineAppControlBootPolicy $replacementFile
+                $replacementPolicy = Get-OfflineAppControlBootPolicy -File $replacementFile -BootTargets $bootTargets
                 $replacementSha256 = (Get-FileHash -LiteralPath $replacementFile.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
             }
             catch {
                 Write-Error "Replacement policy '$ReplacementPath' could not be parsed as a supported compiled App Control policy: $($_.Exception.Message)"
                 return
             }
-            if ($replacementPolicy.IsBase -and -not $replacementPolicy.Audit -and $replacementPolicy.DeniesNtdll) {
-                Write-Error "Refusing replacement policy '$ReplacementPath': it is still an enforced base policy that explicitly denies ntdll.dll."
+            if ($replacementPolicy.IsBase -and -not $replacementPolicy.Audit -and $replacementPolicy.BlocksBoot) {
+                $repTargets = Format-AppControlTargetSummary -Targets $replacementPolicy.BlockedBootTargets
+                Write-Error "Refusing replacement policy '$ReplacementPath': it is still an enforced base policy that explicitly denies boot-critical binary/driver(s) ($repTargets)."
                 return
             }
             $repGuid = [guid]$replacementPolicy.Id
@@ -16347,7 +16578,7 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
             $targetGuid = $repGuid
         }
 
-        $inventory = Get-OfflineAppControlPolicyInventory -WindowsDrive $script:WinDriveLetter -BootDrive $script:BootDriveLetter -Generation $script:VMGen -IncludeEspStaging
+        $inventory = Get-OfflineAppControlPolicyInventory -WindowsDrive $script:WinDriveLetter -BootDrive $script:BootDriveLetter -Generation $script:VMGen -IncludeEspStaging -BootTargets $bootTargets
         foreach ($warn in $inventory.Warnings) {
             Write-Warning $warn
         }
@@ -16356,46 +16587,57 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
         }
 
         $selectedIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        if ($targetGuid -ne [guid]::Empty) {
+        if ($AllCustomPolicies) {
+            foreach ($item in $inventory.Items) {
+                if (-not $item.Policy) { continue }
+                if (-not $item.Policy.IsMicrosoftSigned) {
+                    $null = $selectedIds.Add($item.Policy.Id)
+                }
+            }
+        }
+        elseif ($targetGuid -ne [guid]::Empty) {
             $null = $selectedIds.Add($targetGuid.ToString('B'))
         }
         else {
             foreach ($item in $inventory.Items) {
                 if ($item.IsStaging -or -not $item.Policy) { continue }
-                if ($item.Policy.IsBase -and -not $item.Policy.Audit -and $item.Policy.DeniesNtdll) {
+                if (-not $item.Policy.IsMicrosoftSigned -and $item.Policy.IsBase -and -not $item.Policy.Audit -and $item.Policy.BlocksBoot) {
                     $null = $selectedIds.Add($item.Policy.Id)
                 }
             }
-            # Also include any PolicyId recorded by Event 3077 blocking ntdll.dll if present on disk.
-            $eventLog = Join-Path $script:WinDriveLetter 'Windows\System32\winevt\Logs\Microsoft-Windows-CodeIntegrity%4Operational.evtx'
-            try {
-                if (Test-Path -LiteralPath $eventLog -PathType Leaf -ErrorAction Stop) {
-                    $filter = @{ Path = $eventLog; Id = 3077; StartTime = (Get-Date).AddDays(-7) }
-                    foreach ($eventRecord in (Get-WinEvent -FilterHashtable $filter -MaxEvents 256 -ErrorAction Stop)) {
-                        [xml]$xml = $eventRecord.ToXml()
-                        if ($xml.Event.System.Provider.Name -ne 'Microsoft-Windows-CodeIntegrity') { continue }
-                        $fields = @{}
-                        foreach ($data in $xml.Event.EventData.Data) {
-                            if ($data -is [Xml.XmlElement]) { $fields[$data.GetAttribute('Name')] = $data.InnerText }
-                        }
-                        $image = if ($fields.FileName) { $fields.FileName } else { $fields.FilePath }
-                        if ($image -notmatch '^(?:\\SystemRoot\\|(?:[A-Z]:|\\Device\\HarddiskVolume\d+)\\Windows\\)System32\\ntdll\.dll$') { continue }
-                        $evGuid = [guid]::Empty
-                        if ([guid]::TryParse([string]$fields.PolicyId, [ref]$evGuid)) {
-                            $null = $selectedIds.Add($evGuid.ToString('B'))
-                        }
-                    }
-                }
-            }
-            catch {
-                if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound,*') {
-                    Write-Warning "Could not read guest Code Integrity event log: $($_.Exception.Message)"
+            # Also include any PolicyId recorded by Event 3077 blocking a boot-critical image if present on disk.
+            $evResult = Get-OfflineAppControlBootEvents -WindowsDrive $script:WinDriveLetter -BootTargets $bootTargets
+            if ($evResult.Warning) { Write-Warning $evResult.Warning }
+            foreach ($ev in $evResult.Events) {
+                if ($ev.EventId -eq 3077 -and $ev.PolicyId) {
+                    $null = $selectedIds.Add($ev.PolicyId)
                 }
             }
         }
 
         if ($selectedIds.Count -eq 0) {
-            Write-Host "[OK] No enforced boot-blocking App Control policy denying ntdll.dll was detected. No changes were made." -ForegroundColor Green
+            if ($AllCustomPolicies) {
+                Write-Host "[OK] No non-Microsoft-signed custom App Control policies were found in active stores. No changes were made." -ForegroundColor Green
+                return
+            }
+            $customEnforced = @(
+                $inventory.Items |
+                    Where-Object { -not $_.IsStaging -and $_.Policy -and -not $_.Policy.IsMicrosoftSigned -and $_.Policy.IsBase -and -not $_.Policy.Audit } |
+                    Group-Object { $_.Policy.Id } |
+                    ForEach-Object { ($_.Group | Select-Object -First 1).Policy }
+            )
+            if ($customEnforced.Count -gt 0) {
+                Write-Warning "No explicit boot-critical deny rule or Event 3077 boot block was detected, but $($customEnforced.Count) custom enforced App Control base policy/policies exist on disk:"
+                foreach ($cp in $customEnforced) {
+                    $lbl = if ($cp.Name) { "$($cp.Name) ($($cp.Id))" } else { $cp.Id }
+                    Write-Host "  - $lbl" -ForegroundColor Yellow
+                }
+                Write-Host "  If an implicit allowlist, signer, or hash rule in one of these policies is blocking boot, rerun with:" -ForegroundColor Cyan
+                Write-Host "    .\$(Split-Path -Leaf $PSCommandPath) $($script:InvocationTarget) -FixAppControlBootPolicy -AppControlPolicyId <guid>" -ForegroundColor DarkCyan
+                Write-Host "    .\$(Split-Path -Leaf $PSCommandPath) $($script:InvocationTarget) -FixAppControlBootPolicy -AllCustomPolicies" -ForegroundColor DarkCyan
+                return
+            }
+            Write-Host "[OK] No enforced boot-blocking App Control policy was detected. No changes were made." -ForegroundColor Green
             return
         }
 
@@ -16575,10 +16817,10 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
         }
 
         # Step 3: Post-repair verification via the same offline detector.
-        $postFindings = @(Get-OfflineAppControlBootFindings -WindowsDrive $script:WinDriveLetter -BootDrive $script:BootDriveLetter -Generation $script:VMGen)
+        $postFindings = @(Get-OfflineAppControlBootFindings -WindowsDrive $script:WinDriveLetter -BootDrive $script:BootDriveLetter -Generation $script:VMGen -BootTargets $bootTargets)
         $remainingPolicyCrits = @($postFindings | Where-Object { $_.Severity -eq 'CRIT' -and $_.Message -like 'Enforced-mode policy*' })
         if ($remainingPolicyCrits.Count -eq 0) {
-            Write-Host "[OK] Post-repair scan confirmed no enforced App Control policy denying ntdll.dll remains in active stores." -ForegroundColor Green
+            Write-Host "[OK] Post-repair scan confirmed no enforced App Control policy blocking boot-critical binaries/drivers remains in active stores." -ForegroundColor Green
         }
         else {
             foreach ($rc in $remainingPolicyCrits) {
@@ -16588,6 +16830,7 @@ RpcSs, TLS settings, service protection arguments, Select values and other Contr
 
         Write-ActionLog -Event 'FixAppControlBootPolicy' -Details @{
             Mode                     = $mode
+            AllCustomPolicies        = [bool]$AllCustomPolicies
             TargetPolicyIds          = @($selectedIds)
             BackupDirectory          = $backupDir
             ManifestPath             = $manifestPath
@@ -27405,6 +27648,7 @@ No destructive file or registry cleanup is performed.
             [switch]$FixAppControlBootPolicy,
             [string]$AppControlPolicyId = '',
             [string]$AppControlPolicyReplacementPath = '',
+            [switch]$AllCustomPolicies,
             [switch]$Force,
             [switch]$FixBootSector,
             [string]$BootsectPath = '',
@@ -27626,9 +27870,10 @@ PARAMETERS:
   -FixBoot               Rebuild BCD from scratch
         -FixSecureBootCodeIntegrity  Refresh Gen2 EFI boot manager + SKUSiPolicy.p7b and repair CodeIntegrity Driver.stl/DriverSiPolicy.p7b for winload.efi / 0xc0430001
             -CodeIntegrityPolicySourcePath <path> Optional known-good CodeIntegrity folder/file source; otherwise uses offline WinSxS, then same-build rescue host fallback
-  -FixAppControlBootPolicy     Back up and quarantine (or replace) an enforced App Control (WDAC) policy blocking boot (e.g. STOP 0x6B / 0xC0E90002 on ntdll.dll) across OS and EFI stores; refuses Windows-managed inbox policies and guards UEFI tamper-protected signed base policies
-    -AppControlPolicyId <guid>               (sub-option) Target a specific policy GUID instead of auto-detected ntdll.dll blockers
+  -FixAppControlBootPolicy     Back up and quarantine (or replace) an enforced App Control (WDAC) policy blocking boot (boot-critical binaries, session-init executables, or Boot/System drivers) across OS and EFI stores; refuses Windows-managed inbox policies and guards UEFI tamper-protected signed base policies
+    -AppControlPolicyId <guid>               (sub-option) Target a specific policy GUID instead of auto-detected boot blockers
     -AppControlPolicyReplacementPath <path>  (sub-option) Replace the targeted policy with an approved compiled .cip/.p7b binary (same PolicyId) instead of removing it
+    -AllCustomPolicies                       (sub-option) Quarantine all non-Microsoft-signed custom App Control policies (for implicit allowlist/signer/hash boot blocks) while preserving inbox policies
             -RepairSystemFileSource <path> Optional known-good file or folder to repair from. Skips the component-store scan and the offline SFC fallback entirely
             -SkipOfflineSfc        (sub-option) Never run offline SFC - neither before a same-build version change nor as the final fallback
             -RepairSystemFileMsu <path[,path]>  (sub-option) The guest's cumulative update (.msu/.cab, or a folder of them) to extract the file from
@@ -27860,7 +28105,7 @@ AVAILABLE DISKS:
         # Initialize logging and target (resolve VM/disk, bring disk online, detect partitions)
         # Determine if any write/repair action was requested (exclude pure read-only switches)
         $readOnlySwitches = @('SysCheck', 'CheckDiskHealth', 'ScanNetBindings', 'CheckRDPPolicies', 'CollectEventLogs', 'CollectCrashDumps', 'ShowLastSession', 'GetServicesReport', 'GetCatalogStoreReport', 'GetAppLockerReport', 'ListInstalledUpdates', 'ListStartupPrograms', 'AnalyzeCriticalBootFiles', 'AnalyzeSyntheticDrivers', 'AnalyzeProxyState', 'GetBootPathReport', 'AnalyzeBcdConsistency', 'AnalyzeComponentStore', 'AnalyzeServicingState',         'AnalyzeRecentChanges', 'AnalyzeDomainTrustState', 'GetUefiBootEntry')
-                $hasRepairAction = $PSBoundParameters.Keys | Where-Object { $readOnlySwitches -notcontains $_ -and $_ -notin @('VMName', 'DiskNumber', 'Force', 'LeaveDiskOnline', 'DriveLetter', 'RepairSource', 'CodeIntegrityPolicySourcePath', 'AppControlPolicyId', 'AppControlPolicyReplacementPath', 'EspGuid', 'EspSlot', 'RepairSystemFileSource', 'SkipOfflineSfc', 'RepairSystemFileDonorDisk', 'RepairSystemFileMsu', 'SkipMsuDownload', 'AllowSystemFileDowngrade', 'IncludeServices', 'IssuesOnly', 'BootOnly', 'RDPOnly', 'ConnectivityOnly', 'UpdateOnly', 'SecurityOnly', 'SaveOutput', 'KeepDefaultFilters', 'DriverStartType', 'RecentChangeDays', 'LoadHive', 'UnloadHive', 'TransactionLogScope') }
+                $hasRepairAction = $PSBoundParameters.Keys | Where-Object { $readOnlySwitches -notcontains $_ -and $_ -notin @('VMName', 'DiskNumber', 'Force', 'LeaveDiskOnline', 'DriveLetter', 'RepairSource', 'CodeIntegrityPolicySourcePath', 'AppControlPolicyId', 'AppControlPolicyReplacementPath', 'AllCustomPolicies', 'EspGuid', 'EspSlot', 'RepairSystemFileSource', 'SkipOfflineSfc', 'RepairSystemFileDonorDisk', 'RepairSystemFileMsu', 'SkipMsuDownload', 'AllowSystemFileDowngrade', 'IncludeServices', 'IssuesOnly', 'BootOnly', 'RDPOnly', 'ConnectivityOnly', 'UpdateOnly', 'SecurityOnly', 'SaveOutput', 'KeepDefaultFilters', 'DriverStartType', 'RecentChangeDays', 'LoadHive', 'UnloadHive', 'TransactionLogScope') }
         if ($hasRepairAction) {
             Write-Host "  Tip: if you haven't already, a VM snapshot or disk backup before making changes is always a safe starting point." -ForegroundColor DarkGray
             Write-Host ""
@@ -27882,7 +28127,7 @@ AVAILABLE DISKS:
             if ($FixNtfsAttributeList) { FixNtfsAttributeList -DriveLetter $DriveLetter }
             if ($FixBoot) { RebuildBCD }
             if ($FixSecureBootCodeIntegrity) { RepairSecureBootCodeIntegrity -CodeIntegrityPolicySourcePath $CodeIntegrityPolicySourcePath }
-            if ($FixAppControlBootPolicy) { FixAppControlBootPolicy -PolicyId $AppControlPolicyId -ReplacementPath $AppControlPolicyReplacementPath }
+            if ($FixAppControlBootPolicy) { FixAppControlBootPolicy -PolicyId $AppControlPolicyId -ReplacementPath $AppControlPolicyReplacementPath -AllCustomPolicies:$AllCustomPolicies }
             if ($FixBootSector) { FixBootSector }
             if ($FixBootStorageDrivers) { FixBootStorageDrivers }
             if ($RecreateBootPartition) { RecreateBootPartition }
@@ -28057,6 +28302,7 @@ AVAILABLE DISKS:
     $CodeIntegrityPolicySourcePath = if ($PSBoundParameters.ContainsKey('CodeIntegrityPolicySourcePath')) { $PSBoundParameters['CodeIntegrityPolicySourcePath'] } else { '' }
     $AppControlPolicyId = if ($PSBoundParameters.ContainsKey('AppControlPolicyId')) { $PSBoundParameters['AppControlPolicyId'] } else { '' }
     $AppControlPolicyReplacementPath = if ($PSBoundParameters.ContainsKey('AppControlPolicyReplacementPath')) { $PSBoundParameters['AppControlPolicyReplacementPath'] } else { '' }
+    $AllCustomPolicies = if ($PSBoundParameters.ContainsKey('AllCustomPolicies')) { [switch]$PSBoundParameters['AllCustomPolicies'] } else { [switch]$false }
     $EspGuid = if ($PSBoundParameters.ContainsKey('EspGuid')) { $PSBoundParameters['EspGuid'] } else { '' }
     $EspSlot = if ($PSBoundParameters.ContainsKey('EspSlot')) { [int]$PSBoundParameters['EspSlot'] } else { 0 }
     $DriveLetter = if ($PSBoundParameters.ContainsKey('DriveLetter')) { $PSBoundParameters['DriveLetter'] }      else { '' }

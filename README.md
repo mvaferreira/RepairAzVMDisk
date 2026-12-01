@@ -155,11 +155,12 @@ Explicit action options run as requested without adding a system check. Keep spe
 .\Repair-AzVMDisk.ps1 -DiskNumber 3 -FixSecureBootCodeIntegrity
 
 # Back up and quarantine (or replace) an enforced App Control (WDAC) policy blocking boot
-# (for example STOP 0x6B / 0xC0E90002 blocking ntdll.dll). Refuses Microsoft-signed inbox policies
-# and guards UEFI tamper-protected signed base policies.
+# (boot-critical binaries, session-init executables, or Boot/System drivers). Refuses
+# Microsoft-signed inbox policies and guards UEFI tamper-protected signed base policies.
 .\Repair-AzVMDisk.ps1 -DiskNumber 3 -FixAppControlBootPolicy
 .\Repair-AzVMDisk.ps1 -DiskNumber 3 -FixAppControlBootPolicy -AppControlPolicyId '{11111111-2222-3333-4444-555555555555}'
 .\Repair-AzVMDisk.ps1 -DiskNumber 3 -FixAppControlBootPolicy -AppControlPolicyReplacementPath C:\Temp\ApprovedPolicy.cip
+.\Repair-AzVMDisk.ps1 -DiskNumber 3 -FixAppControlBootPolicy -AllCustomPolicies
 
 # Full Gen1 / BIOS-MBR boot repair
 # -RecreateBootPartition exits without deleting/recreating if a valid Active boot partition already exists.
@@ -640,7 +641,7 @@ first.
 | **0xC000021A** | STATUS_SYSTEM_PROCESS_TERMINATED | winlogon/csrss/lsass crash after bad update or file/registry mismatch — or smss failing to load `win32k.sys`/`win32kbase.sys`/`win32kfull.sys` (0xC000021A with 0xC0000428) | `-SysCheck` (flags a win32k image or SubSystems `Kmode` failing trust) → `-RepairSystemFile win32k.sys` → `-FixWinlogon` → `-RestoreRegistryFromRegBack` → `-FixPendingUpdates` → `-RunSFC` → `-RepairComponentStore` | [0xC000021A][c21a] |
 | **0x000000EF** | CRITICAL_PROCESS_DIED | Critical system process missing/corrupt | `-RepairSystemFile <proc>.exe` → `-FixWinlogon` → `-RunSFC` → `-RepairComponentStore` | [Critical service failed][csf] |
 | **0x00000067** | CONFIG_INITIALIZATION_FAILED | Stale IMC hive entries in BCD | `-FixBoot` | [Boot errors][be] |
-| **0x0000006B** (0xC0E90002) | PROCESS1_INITIALIZATION_FAILED (App Control block) | Enforced App Control (WDAC) policy explicitly denies `ntdll.dll` in a boot signing scenario | `-SysCheck` (detects enforced `ntdll.dll` deny policies offline without a dump) → `-FixAppControlBootPolicy` (optionally `-AppControlPolicyId` or `-AppControlPolicyReplacementPath`) | [Boot errors][be] |
+| **0x0000006B** / **0x0000005A** / **0x0000007B** / **0xC000021A** (App Control / **0xC0E90002**) | Early boot blocked by App Control (WDAC) policy | Enforced custom App Control policy explicitly or implicitly blocks a boot-critical binary, session-init image, or Boot/System driver | `-SysCheck` (detects boot-blocking App Control policies and Code Integrity 3077 boot blocks offline without a dump; ignores non-boot app denies) → `-FixAppControlBootPolicy` (or `-AppControlPolicyId`, `-AppControlPolicyReplacementPath`, `-AllCustomPolicies`) | [Boot errors][be] |
 | **0xC0000428** | "Windows cannot verify the digital signature" / Invalid Image Hash | Unsigned/corrupt boot driver — **or a damaged catalog store**, which looks identical | `-GetCatalogStoreReport` **first** → if the store is `Unusable`, `-RepairCatalogStore <donor CatRoot>`; if the store is healthy, `-RepairSystemFile <driver or System32 image, e.g. win32k.sys>` → `-FixSecureBootCodeIntegrity` → `-DisableMemoryIntegrity` | [Invalid image hash][cih], [Disabling Secure Boot][sb] |
 | **0x0000005A** | CRITICAL_SERVICE_FAILED (commonly with 0xC0000428) | A boot/system-start driver failed signature verification | Same as 0xC0000428. If disabling the named driver just moves the bugcheck to a different driver, the store is at fault, not the binaries | [Critical service failed][csf], [Invalid image hash][cih] |
 | **0xc0430001** | winload.efi Code Integrity error (Gen2) | Stale EFI boot manager / Code-Integrity policy payloads | `-FixSecureBootCodeIntegrity` (optionally `-CodeIntegrityPolicySourcePath`) | [Invalid image hash][cih] |
