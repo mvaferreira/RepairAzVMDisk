@@ -1,7 +1,5 @@
 name: Create Release
 
-# Re-register this workflow after the repository history cleanup.
-
 on:
   push:
     tags:
