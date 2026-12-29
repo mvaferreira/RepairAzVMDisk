@@ -471,6 +471,67 @@ and confirm the RPC services share a process.
 
 ### Windows Update
 
+For a failed update with `0x800f081f` (`CBS_E_SOURCE_MISSING`), start with
+`-AnalyzeComponentStore`. It reports both component-store corruption and files
+the update requested that are still missing from the offline image. A clean
+DISM scan does not rule out the second problem.
+
+```powershell
+# Diagnose the offline image without modifying Windows
+.\Repair-AzVMDisk.ps1 -DiskNumber 3 -AnalyzeComponentStore
+
+# Repair component-store corruption without installing an update
+.\Repair-AzVMDisk.ps1 -DiskNumber 3 -RepairComponentStore -AutoRepairSource
+
+# Retry the specific failed update (use the original Catalog filename)
+.\Repair-AzVMDisk.ps1 -DiskNumber 3 `
+    -RepairServicingUpdate 'D:\Updates\Windows11.0-KB1234567-x64.msu' `
+    -ServicingSource 'D:\DonorCabs'
+```
+
+`-AutoRepairSource` can source exact payloads, component manifests, and package
+metadata for offline DISM. If automatic sourcing is incomplete, provide a
+matching serviced Windows folder or image via `-RepairSource`. This path
+does not install an update on the guest. The script verifies the store with a
+fresh DISM scan. Servicing can re-encode a compressed manifest, so its on-disk
+hash can change even when its decoded XML is identical.
+
+`-RepairServicingUpdate` is a separate, experimental action. It changes the
+guest's update level and requires confirmation unless `-Force` is specified.
+Test on a disk copy first. It uses recent offline `CBS.log` and uncompressed
+`CbsPersist_*.log` files to match missing content to the selected KB. It does
+not download packages or repair unrelated updates.
+
+Lab validation covered component-store repairs on Windows 10, Windows 11,
+and Windows Server 2016, 2019, 2022, and 2025. It also covered a Windows 11
+checkpoint update recovered after store repair and a Server 2016 update
+that installed successfully but still needed missing files repaired.
+
+- `-ServicingSource` is required. Pass one or more matching Microsoft-signed
+  CABs or folders containing them, such as CABs from the matching Languages
+  and Optional Features media. Loose files are accepted only when they match
+  a SHA-256 entry in a Microsoft-signed CAB index. If any identified file is
+  unavailable, the script does not retry the update.
+- `-ServicingCheckpoint` accepts the original Microsoft-signed prerequisite
+  MSUs when the Update Catalog lists checkpoints for the target update,
+  for example `-ServicingCheckpoint 'D:\Updates\Windows11.0-KB1234566-x64.msu'`.
+  Do not include unrelated MSUs. DISM decides which prerequisites apply.
+- If DISM does not expose a matching scratch folder, the script cannot offer
+  the files. DISM may still stage the selected update; the script reports
+  the repair as unverified. It does not write directly into the guest's
+  Windows component store. The rescue host retains the DISM log and offline
+  registry hive backups.
+- If adding the update fails because the component store is corrupt, the
+  script first runs offline `RestoreHealth` with the verified source. It
+  retries the update once, only if the identified files are restored and no
+  servicing action is pending. If DISM actually installed the update but
+  left the identified files missing, the script repairs those files without
+  reinstalling the update.
+- Finish existing pending servicing before running this action. If DISM stages
+  the update for the next boot, boot the repaired guest. If Windows offers
+  **Update and restart** in the guest, use it and then verify the installed
+  KB or build. This action never restarts the rescue host.
+
 ```powershell
 # Fix pending/stuck Windows Updates
 .\Repair-AzVMDisk.ps1 -DiskNumber 3 -FixPendingUpdates

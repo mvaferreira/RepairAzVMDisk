@@ -16,8 +16,8 @@
 
     .SYNOPSIS
         Offline Azure VM disk repair and diagnostic script for use on a Hyper-V rescue VM.
-        Author: Marcus Ferreira marcus.ferreira[at]microsoft[dot]com
-        Version: 0.9.9
+        Author: Marcus Ferreira (@mvaferreira)
+        Version: 0.10.3
 
     .DESCRIPTION
         Repair-AzVMDisk.ps1 attaches the OS disk of a broken Azure VM to a Hyper-V rescue VM and performs
@@ -221,6 +221,25 @@
         Microsoft-signed Windows inbox/platform policy. Useful when a custom allowlist or
         signer/hash policy implicitly blocks boot without an explicit filename/path deny rule.
 
+    .PARAMETER RepairServicingUpdate
+        Experimental: retry the specified Microsoft Update Catalog MSU on the offline
+        Windows disk when recent CBS logs identify exact missing files for that update.
+        Unlike -RepairComponentStore, this can change the installed update level. Use a
+        disposable copy first. No packages are downloaded or written into the guest by
+        the script itself; DISM validates and applies them.
+
+    .PARAMETER ServicingSource
+        Signed donor CAB files, or folders containing them, for -RepairServicingUpdate.
+        Matching loose files are accepted only when their SHA-256 hashes are in a
+        Microsoft-signed CAB index. Every identified missing file must have a source.
+
+    .PARAMETER ServicingCheckpoint
+        Original signed prerequisite checkpoint MSUs for -RepairServicingUpdate.
+        Supply only the checkpoints listed for the target update in the Catalog.
+
+    .EXAMPLE
+        PS> .\Repair-AzVMDisk.ps1 -DiskNumber 3 -RepairServicingUpdate 'D:\Updates\Windows11.0-KB1234567-x64.msu' -ServicingSource 'D:\DonorCabs'
+
     .EXAMPLE
         # Show help and available disks without mounting a target
         PS> .\Repair-AzVMDisk.ps1
@@ -369,6 +388,7 @@ param (
     [Parameter(ParameterSetName = 'Repair')][switch]$GetUefiBootEntry,
     [Parameter(ParameterSetName = 'Repair')][switch]$FixUefiBootEntry,
     [Parameter(ParameterSetName = 'Repair')][switch]$RepairComponentStore,
+    [Parameter(ParameterSetName = 'Repair')][string]$RepairServicingUpdate = '',
     [Parameter(ParameterSetName = 'Repair')][switch]$AnalyzeComponentStore,
     [Parameter(ParameterSetName = 'Repair')][Alias('TryLGKC')][switch]$TryLKGC,
     [Parameter(ParameterSetName = 'Repair')][switch]$TryOtherBootConfig,
@@ -509,6 +529,7 @@ dynamicparam {
         'FixAppControlBootPolicy',
         'FixUefiBootEntry',
         'RepairComponentStore',
+        'RepairServicingUpdate',
         'GetServicesReport',
         'GetCatalogStoreReport',
         'EnableDriverOrService',
@@ -581,9 +602,14 @@ dynamicparam {
         & $addParam 'SkipMsuDownload' ([switch]) 'Repair' $null
         & $addParam 'AllowSystemFileDowngrade' ([switch]) 'Repair' $null
     }
-    # -RepairSource: sub-option of -RepairComponentStore
+    # Sub-options of -RepairComponentStore
     if ($PSBoundParameters.ContainsKey('RepairComponentStore')) {
         & $addParam 'RepairSource' ([string]) 'Repair' ''
+        & $addParam 'AutoRepairSource' ([switch]) 'Repair' $null
+    }
+    if ($PSBoundParameters.ContainsKey('RepairServicingUpdate')) {
+        & $addParam 'ServicingSource' ([string[]]) 'Repair' @()
+        & $addParam 'ServicingCheckpoint' ([string[]]) 'Repair' @()
     }
     # -IncludeServices, -IssuesOnly: sub-options of -GetServicesReport
     if ($PSBoundParameters.ContainsKey('GetServicesReport')) {
@@ -6306,7 +6332,18 @@ loaded from them must be unloaded first.
     }
 
     function RunDismHealth {
-        param([string]$RepairSource = '')
+        param([string]$RepairSource = '', [switch]$AutoRepairSource)
+
+        if ($AutoRepairSource -and -not $RepairSource) {
+            Invoke-CbsAutoRepair
+            return
+        }
+        if ($AutoRepairSource -and (Test-Path -LiteralPath $RepairSource -PathType Container)) {
+            $windowsSource = Resolve-Path -LiteralPath $RepairSource -ErrorAction Stop
+            if ($windowsSource.Provider.Name -ne 'FileSystem') { throw 'The repair source must be a filesystem path.' }
+            Invoke-CbsAutoRepair -BaseSource $windowsSource.ProviderPath
+            return
+        }
 
         Write-Host "Repairing component store (DISM ScanHealth + RestoreHealth)..." -ForegroundColor Yellow
         try {
@@ -6318,6 +6355,7 @@ loaded from them must be unloaded first.
 
             # Determine repair source
             $sourceArg = ''
+            $baseSource = ''
             $mountedIso = $null
             $extractedCab = $null
 
@@ -6342,14 +6380,16 @@ loaded from them must be unloaded first.
                         Write-Host "Available images in WIM:" -ForegroundColor Cyan
                         & dism /Get-WimInfo /WimFile:"$wimPath" | Out-Host
                         $wimIndex = Read-Host "Enter the image index to use as repair source (e.g. 1, 2, 3)"
-                        $sourceArg = "/Source:wim:$($wimPath):$wimIndex /LimitAccess"
+                        $baseSource = "wim:$($wimPath):$wimIndex"
+                        $sourceArg = "/Source:$baseSource /LimitAccess"
                         Write-Host "Using ISO source: wim:$($wimPath):$wimIndex" -ForegroundColor Green
                     }
                     '.wim' {
                         Write-Host "Available images in WIM:" -ForegroundColor Cyan
                         & dism /Get-WimInfo /WimFile:"$RepairSource" | Out-Host
                         $wimIndex = Read-Host "Enter the image index to use as repair source (e.g. 1, 2, 3)"
-                        $sourceArg = "/Source:wim:$($RepairSource):$wimIndex /LimitAccess"
+                        $baseSource = "wim:$($RepairSource):$wimIndex"
+                        $sourceArg = "/Source:$baseSource /LimitAccess"
                         Write-Host "Using WIM source: wim:$($RepairSource):$wimIndex" -ForegroundColor Green
                     }
                     '.msu' {
@@ -6364,12 +6404,14 @@ loaded from them must be unloaded first.
                             return
                         }
                         Write-Host "Extracted cab: $($cabFile.Name)" -ForegroundColor Cyan
-                        $sourceArg = "/Source:$($cabFile.FullName) /LimitAccess"
+                        $baseSource = $cabFile.FullName
+                        $sourceArg = "/Source:$baseSource /LimitAccess"
                         $extractedCab = $msuExtract
                         Write-Host "Using MSU/CAB source: $($cabFile.FullName)" -ForegroundColor Green
                     }
                     '.cab' {
-                        $sourceArg = "/Source:$RepairSource /LimitAccess"
+                        $baseSource = $RepairSource
+                        $sourceArg = "/Source:$baseSource /LimitAccess"
                         Write-Host "Using CAB source: $RepairSource" -ForegroundColor Green
                     }
                     default {
@@ -6400,6 +6442,11 @@ loaded from them must be unloaded first.
                     }
                 }
                 $sourceArg = "/Source:C:\Windows\WinSxS /LimitAccess"
+            }
+
+            if ($AutoRepairSource) {
+                Invoke-CbsAutoRepair -BaseSource $baseSource
+                return
             }
 
             Write-Host "Step 1/2: ScanHealth" -ForegroundColor Cyan
@@ -22825,15 +22872,15 @@ namespace RepairAzVMDisk
         switch ($Build) {
             '9200'  { if ($client) { return 'Windows 8(?!\.1)' } else { return 'Windows Server 2012(?! R2)' } }
             '9600'  { if ($client) { return 'Windows 8\.1' } else { return 'Windows Server 2012 R2' } }
-            '14393' { if ($client) { return 'Windows 10 Version 1607' } else { return 'Windows Server 2016' } }
-            '17763' { if ($client) { return 'Windows 10 Version 1809' } else { return 'Windows Server 2019' } }
-            '19044' { return 'Windows 10 Version 21H2' }
-            '19045' { return 'Windows 10 Version 22H2' }
+            '14393' { if ($client) { return 'Windows 10,? version 1607' } else { return 'Windows Server 2016' } }
+            '17763' { if ($client) { return 'Windows 10,? version 1809' } else { return 'Windows Server 2019' } }
+            '19044' { return 'Windows 10,? version 21H2' }
+            '19045' { return 'Windows 10,? version 22H2' }
             '20348' { return 'Microsoft server operating system,? version 21H2' }
-            '22621' { return 'Windows 11 Version 22H2' }
-            '22631' { return 'Windows 11 Version 23H2' }
-            '26100' { if ($client) { return 'Windows 11 Version 24H2' } else { return 'Microsoft server operating system,? version 24H2' } }
-            '26200' { return 'Windows 11 Version 25H2' }
+            '22621' { return 'Windows 11,? version 22H2' }
+            '22631' { return 'Windows 11,? version 23H2' }
+            '26100' { if ($client) { return 'Windows 11,? version 24H2' } else { return 'Microsoft server operating system,? version 24H2' } }
+            '26200' { return 'Windows 11,? version 25H2' }
         }
         return $null
     }
@@ -22922,6 +22969,69 @@ namespace RepairAzVMDisk
         catch { return [int64]-1 }
     }
 
+    function Get-RepairUpdatePackage {
+        param(
+            [string]$Kb, [string]$ProductPattern, [string]$ArchitectureLabel,
+            [hashtable]$Run, [switch]$ForComponentStore
+        )
+        if ($Run.DownloadedMsu.ContainsKey($Kb)) { return $Run.DownloadedMsu[$Kb] }
+        if ($Run.CatalogFailure.ContainsKey($Kb)) {
+            Write-Host "  $($Run.CatalogFailure[$Kb])" -ForegroundColor DarkGray
+            return
+        }
+        Write-Host "  Checking access to the Microsoft Update Catalog..." -ForegroundColor Yellow
+        if ($null -eq $Run.Connectivity) { $Run.Connectivity = Test-UpdateCatalogConnectivity }
+        if (-not $Run.Connectivity.Reachable) {
+            Write-Warning "  The Microsoft Update Catalog is not reachable from this VM, so $Kb cannot be downloaded here:"
+            foreach ($f in $Run.Connectivity.Failures) { Write-Warning "    $f" }
+            $Run.CatalogFailure[$Kb] = 'Catalog unreachable (see above).'
+            return
+        }
+        try {
+            $html = Invoke-CatalogHttpRequest -Uri ('https://www.catalog.update.microsoft.com/Search.aspx?q=' + [uri]::EscapeDataString($Kb))
+            $row = (Select-UpdateCatalogRow -Html $html -Kb $Kb -ProductPattern $ProductPattern -ArchitectureLabel $ArchitectureLabel).Selected
+            if (-not $row) { throw "no catalog entry for $Kb matches this product and $ArchitectureLabel" }
+            Write-Host "  Catalog entry: $($row.Title)" -ForegroundColor DarkGray
+            $urls = @(Get-UpdateCatalogDownloadUrls -UpdateId $row.UpdateId | Where-Object { $_ -match '\.(msu|cab)$' })
+            if ($ForComponentStore -and $urls.Count -gt 1) {
+                $urls = @($urls | Where-Object { $_ -match ('(?i)' + [regex]::Escape($Kb) + '(?!\d)') })
+                if ($urls.Count -ne 1) { throw 'could not distinguish the requested update from its checkpoint packages' }
+            }
+            $url = $urls | Select-Object -First 1
+            if (-not $url) { throw 'the catalog returned no package URL' }
+            if (-not (Test-MicrosoftDownloadUrl -Url $url)) { throw "refusing a download from a non-Microsoft host: $url" }
+            $size = Get-RemoteContentLength -Url $url
+            $need = if ($size -gt 0) { [int64]($size * 3.5) } else { [int64]6GB }
+            $scratch = Get-SystemFileScratchRoot -RequiredBytes $need -ExcludeDiskNumbers @($script:DiskNumber)
+            if (-not $scratch -or -not $scratch.Sufficient) {
+                throw ("not enough free space to download and unpack the update (needs about {0:N1} GB; best volume {1} has {2:N1} GB)" -f ($need / 1GB), $(if ($scratch) { $scratch.Root } else { 'none' }), $(if ($scratch) { $scratch.Free / 1GB } else { 0 }))
+            }
+            if ($ForComponentStore -and $Run.WorkDir) {
+                $root = [System.IO.Path]::GetPathRoot($Run.WorkDir)
+                if ([System.IO.DriveInfo]::new($root).AvailableFreeSpace -lt $need) {
+                    throw "not enough free space on the component-store scratch volume ($root)"
+                }
+            }
+            if (-not $Run.WorkDir) {
+                $name = if ($ForComponentStore) { 'RepairAzVMDisk-cbs-' + [guid]::NewGuid().ToString('N') } else { 'RepairAzVMDisk-rsf-' + (Get-Date -Format 'yyyyMMddHHmmss') }
+                $Run.WorkDir = Join-Path $scratch.Root $name
+                $null = New-Item -ItemType Directory -Path $Run.WorkDir -Force -ErrorAction Stop
+            }
+            $dest = Join-Path $Run.WorkDir ([System.IO.Path]::GetFileName(([uri]$url).AbsolutePath))
+            Write-Host ("  Downloading {0} ({1}) to {2}..." -f $Kb, $(if ($size -gt 0) { '{0:N0} MB' -f ($size / 1MB) } else { 'size unknown' }), $dest) -ForegroundColor Yellow
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $wc = New-Object System.Net.WebClient
+            try { $wc.Proxy = Get-CatalogWebProxy; $wc.DownloadFile($url, $dest) } finally { $wc.Dispose() }
+            Write-Host ("    downloaded in {0:N0}s" -f $sw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
+            $Run.DownloadedMsu[$Kb] = $dest
+            return $dest
+        }
+        catch {
+            Write-Warning "  Could not download ${Kb}: $(Get-InnermostExceptionMessage $_.Exception)"
+            $Run.CatalogFailure[$Kb] = "Download of $Kb already failed in this run."
+        }
+    }
+
     function Get-SystemFileScratchRoot {
         # A writable local volume for downloads and extraction: never the target disk, a
         # read-only disk, or another attached Windows installation (a donor, or some other
@@ -22972,7 +23082,7 @@ namespace RepairAzVMDisk
         $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction SilentlyContinue
         $subject = if ($sig -and $sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }
         return [pscustomobject]@{
-            Valid   = ($sig -and "$($sig.Status)" -eq 'Valid' -and $subject -match 'O=Microsoft Corporation')
+            Valid   = ($sig -and "$($sig.Status)" -eq 'Valid' -and $subject -match '(?:^|,\s*)O=Microsoft Corporation(?:,|$)')
             Status  = if ($sig) { "$($sig.Status)" } else { 'Unknown' }
             Subject = $subject
         }
@@ -23161,17 +23271,26 @@ namespace RepairAzVMDisk {
     }
 
     function Expand-MsuSystemFile {
-        # Extracts every copy of one file from a cumulative update (.msu, or the .cab inside
-        # it) together with the component folder it belongs to. The package signature must
-        # be a valid Microsoft signature; the cabinets nested inside a signed cabinet are
-        # covered by it. Extraction is cached under WorkDir for the rest of the run.
         param(
             [Parameter(Mandatory)][string]$PackagePath,
             [Parameter(Mandatory)][string]$FileName,
             [Parameter(Mandatory)][string]$WorkDir
         )
+        Expand-RepairUpdatePayload -PackagePath $PackagePath -FileNames @($FileName) -WorkDir $WorkDir
+    }
+
+    function Expand-RepairUpdatePayload {
+        # Walk the signed update once for all requested names; keep each component identity.
+        param(
+            [Parameter(Mandatory)][string]$PackagePath,
+            [Parameter(Mandatory)][string[]]$FileNames,
+            [Parameter(Mandatory)][string]$WorkDir,
+            [switch]$FullFilesOnly
+        )
         $result = [pscustomobject]@{ Outcome = 'NotInPackage'; Detail = ''; Files = @() }
         $expandExe = Join-Path $env:SystemRoot 'System32\expand.exe'
+        $requested = @{}
+        foreach ($name in $FileNames) { $requested[$name] = $name }
 
         $sig = Test-MicrosoftPackageSignature -Path $PackagePath
         if (-not $sig.Valid) {
@@ -23228,7 +23347,12 @@ namespace RepairAzVMDisk {
             if (-not $visited.Add($item.Path)) { continue }
             $entries = @(Get-CabinetEntries -CabPath $item.Path)
             $leafKey = & $cabKey $item.Path
-            if (@($entries | Where-Object { [System.IO.Path]::GetFileName($_) -ieq $FileName }).Count -gt 0) {
+            $matchesInCab = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($entry in $entries) {
+                $leaf = [System.IO.Path]::GetFileName($entry)
+                if ($requested.ContainsKey($leaf)) { $null = $matchesInCab.Add($requested[$leaf]) }
+            }
+            foreach ($FileName in $matchesInCab) {
                 $dest = Join-Path $pkgDir ("f-$leafKey-" + ($FileName -replace '[^A-Za-z0-9_\-\.]', '_'))
                 if (-not (Test-Path -LiteralPath (Join-Path $dest '.complete'))) {
                     Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue
@@ -23254,11 +23378,13 @@ namespace RepairAzVMDisk {
         }
 
         $files = foreach ($path in ($found | Select-Object -Unique)) {
+            $FileName = [System.IO.Path]::GetFileName($path)
             $parent = Split-Path $path -Parent
             $parentLeaf = Split-Path $parent -Leaf
             $differential = $parentLeaf -in @('f', 'r', 'n')
             $component = if ($differential) { Split-Path (Split-Path $parent -Parent) -Leaf } else { $parentLeaf }
             $kind = if ($parentLeaf -eq 'f') { 'ForwardDelta' } elseif ($parentLeaf -eq 'r') { 'ReverseDelta' } elseif ($parentLeaf -eq 'n') { 'NullDelta' } else { 'Unknown' }
+            if ($FullFilesOnly -and $kind -in @('ForwardDelta', 'ReverseDelta')) { continue }
             $filePath = $path
             if ($kind -eq 'NullDelta') {
                 # A null differential is a delta against an empty file: it rebuilds the
@@ -23715,50 +23841,8 @@ namespace RepairAzVMDisk {
         if ($lcu) { Write-Host "  Installed cumulative update: $($lcu.Kb) ($($lcu.Name))" -ForegroundColor DarkGray }
 
         if ($packages.Count -eq 0 -and $lcu -and -not $SkipMsuDownload) {
-            if ($run.DownloadedMsu.ContainsKey($lcu.Kb)) { $packages.Add($run.DownloadedMsu[$lcu.Kb]) }
-            elseif ($run.CatalogFailure.ContainsKey($lcu.Kb)) { Write-Host "  $($run.CatalogFailure[$lcu.Kb])" -ForegroundColor DarkGray }
-            else {
-                Write-Host "  Checking access to the Microsoft Update Catalog..." -ForegroundColor Yellow
-                if ($null -eq $run.Connectivity) { $run.Connectivity = Test-UpdateCatalogConnectivity }
-                if (-not $run.Connectivity.Reachable) {
-                    Write-Warning "  The Microsoft Update Catalog is not reachable from this VM, so $($lcu.Kb) cannot be downloaded here:"
-                    foreach ($f in $run.Connectivity.Failures) { Write-Warning "    $f" }
-                    $run.CatalogFailure[$lcu.Kb] = 'Catalog unreachable (see above).'
-                }
-                else {
-                    try {
-                        $html = Invoke-CatalogHttpRequest -Uri ('https://www.catalog.update.microsoft.com/Search.aspx?q=' + [uri]::EscapeDataString($lcu.Kb))
-                        $row = (Select-UpdateCatalogRow -Html $html -Kb $lcu.Kb -ProductPattern $productPattern -ArchitectureLabel $archLabel).Selected
-                        if (-not $row) { throw "no catalog entry for $($lcu.Kb) matches this product and $archLabel" }
-                        Write-Host "  Catalog entry: $($row.Title)" -ForegroundColor DarkGray
-                        $url = @(Get-UpdateCatalogDownloadUrls -UpdateId $row.UpdateId | Where-Object { $_ -match '\.msu$' -or $_ -match '\.cab$' }) | Select-Object -First 1
-                        if (-not $url) { throw 'the catalog returned no package URL' }
-                        if (-not (Test-MicrosoftDownloadUrl -Url $url)) { throw "refusing a download from a non-Microsoft host: $url" }
-                        $size = Get-RemoteContentLength -Url $url
-                        $need = if ($size -gt 0) { [int64]($size * 3.5) } else { [int64]6GB }
-                        $scratch = Get-SystemFileScratchRoot -RequiredBytes $need -ExcludeDiskNumbers @($script:DiskNumber)
-                        if (-not $scratch -or -not $scratch.Sufficient) {
-                            throw ("not enough free space to download and unpack the update (needs about {0:N1} GB; best volume {1} has {2:N1} GB)" -f ($need / 1GB), $(if ($scratch) { $scratch.Root } else { 'none' }), $(if ($scratch) { $scratch.Free / 1GB } else { 0 }))
-                        }
-                        if (-not $run.WorkDir) {
-                            $run.WorkDir = Join-Path $scratch.Root ('RepairAzVMDisk-rsf-' + (Get-Date -Format 'yyyyMMddHHmmss'))
-                            $null = New-Item -ItemType Directory -Path $run.WorkDir -Force
-                        }
-                        $dest = Join-Path $run.WorkDir ([System.IO.Path]::GetFileName(([uri]$url).AbsolutePath))
-                        Write-Host ("  Downloading {0} ({1}) to {2}..." -f $lcu.Kb, $(if ($size -gt 0) { '{0:N0} MB' -f ($size / 1MB) } else { 'size unknown' }), $dest) -ForegroundColor Yellow
-                        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-                        $wc = New-Object System.Net.WebClient
-                        try { $wc.Proxy = Get-CatalogWebProxy; $wc.DownloadFile($url, $dest) } finally { $wc.Dispose() }
-                        Write-Host ("    downloaded in {0:N0}s" -f $sw.Elapsed.TotalSeconds) -ForegroundColor DarkGray
-                        $run.DownloadedMsu[$lcu.Kb] = $dest
-                        $packages.Add($dest)
-                    }
-                    catch {
-                        Write-Warning "  Could not download $($lcu.Kb): $(Get-InnermostExceptionMessage $_.Exception)"
-                        $run.CatalogFailure[$lcu.Kb] = "Download of $($lcu.Kb) already failed in this run."
-                    }
-                }
-            }
+            $download = Get-RepairUpdatePackage -Kb $lcu.Kb -ProductPattern $productPattern -ArchitectureLabel $archLabel -Run $run
+            if ($download) { $packages.Add($download) }
         }
 
         foreach ($pkg in $packages) {
@@ -26070,8 +26154,1189 @@ Use this when stale proxy/PAC settings prevent WinRM/RDP reachability after migr
         }
     }
 
+    function Get-CbsLogSegment {
+        param([string]$Path, $Cursor)
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+            if ($Cursor) { return }
+            return [pscustomobject]@{ Offset = 0L; Anchor = '' }
+        }
+        $stream = [System.IO.File]::Open($Path, 'Open', 'Read', [System.IO.FileShare]'ReadWrite, Delete')
+        $reader = [System.IO.BinaryReader]::new($stream)
+        try {
+            $offset = if ($Cursor) { $Cursor.Offset } else { $stream.Length }
+            if ($offset -gt $stream.Length) { return }
+            $anchorLength = [int][Math]::Min(256, $offset)
+            $stream.Position = $offset - $anchorLength
+            $anchor = [Convert]::ToBase64String($reader.ReadBytes($anchorLength))
+            if (-not $Cursor) { return [pscustomobject]@{ Offset = $offset; Anchor = $anchor } }
+            if ($anchor -cne $Cursor.Anchor) { return }
+            $text = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8, $true)
+            try { return $text.ReadToEnd() } finally { $text.Dispose() }
+        }
+        finally { $reader.Dispose() }
+    }
+
+    function Get-CbsSupplyRelativePath {
+        param([string]$Name)
+        if ($Name -notmatch '^[a-z0-9][a-z0-9_.~-]*(?:\\[a-z0-9][a-z0-9_.~-]*)?$') { return }
+        $parts = $Name.Split('\')
+        $leaf = $parts[-1]
+        if ($leaf -match '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)|\.$') { return }
+        if ($parts.Count -eq 2) {
+            if (Split-ComponentIdentity -Name $parts[0]) { return "WinSxS\$Name" }
+        }
+        elseif ($leaf -match '\.manifest$' -and (Split-ComponentIdentity -Name ($leaf -replace '\.manifest$', ''))) {
+            return "WinSxS\Manifests\$leaf"
+        }
+        elseif ($leaf -match '^[a-z0-9_.-]+~[0-9a-f]{16}~(?:amd64|arm64|x86|wow64|msil|neutral)~[a-z0-9-]*~\d+\.\d+\.\d+\.\d+\.(?:mum|cat)$') {
+            return "Servicing\Packages\$leaf"
+        }
+    }
+
+    function Copy-CbsSupplyFile {
+        param([string]$Source, [string]$Destination, [string]$ExpectedHash)
+        if (-not $ExpectedHash) { $ExpectedHash = (Get-FileHash -LiteralPath $Source -ErrorAction Stop).Hash }
+        $parent = Split-Path -LiteralPath $Destination
+        $null = [IO.Directory]::CreateDirectory($parent)
+        $temporary = Join-Path $parent ([guid]::NewGuid().ToString('N') + '.tmp')
+        try {
+            [IO.File]::Copy($Source, $temporary)
+            if ((Get-FileHash -LiteralPath $temporary -ErrorAction Stop).Hash -ne $ExpectedHash) {
+                throw "Servicing source changed while it was copied: $(Split-Path -Leaf $Source)"
+            }
+            if ([IO.File]::Exists($Destination)) {
+                if ((Get-FileHash -LiteralPath $Destination -ErrorAction Stop).Hash -ne $ExpectedHash) {
+                    throw "Conflicting servicing sources for $(Split-Path -Leaf $Destination)."
+                }
+            }
+            else { [IO.File]::Move($temporary, $Destination) }
+        }
+        finally {
+            if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+        }
+    }
+
+    function Get-CbsMissingUpdateContent {
+        param([string]$WindowsRoot, [string]$Kb, [datetime]$Since = (Get-Date).AddDays(-14))
+        $folder = Join-Path $WindowsRoot 'Logs\CBS'
+        $kbPattern = if ($Kb) { [regex]::Escape($Kb) } else { 'KB\d{6,8}' }
+        $pattern = '(?i)\bNot able to find .*[\\/]Windows[\d.]+-(?<Kb>' + $kbPattern +
+            ')-(?:amd64|x64|x86|arm64)[^\\/\s]*[\\/](?<Name>[a-z0-9_.~-]+(?:\\[a-z0-9_.~-]+)?)\s+in directory local source\b'
+        $known = @{}
+        foreach ($log in @(Get-ChildItem -LiteralPath $folder -File -ErrorAction SilentlyContinue | Where-Object {
+                    $_.Name -match '^(CBS|CbsPersist_\d+)\.log$' -and $_.LastWriteTime -ge $Since -and
+                    -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+                })) {
+            $floor = $Since.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+            $stream = [IO.File]::Open($log.FullName, 'Open', 'Read', [IO.FileShare]'ReadWrite, Delete')
+            $reader = [IO.StreamReader]::new($stream)
+            try {
+                while ($null -ne ($line = $reader.ReadLine())) {
+                    if ($line.Length -lt 19 -or [string]::CompareOrdinal($line, 0, $floor, 0, 19) -lt 0 -or $line -notmatch $pattern) { continue }
+                    $name = $Matches.Name
+                    $update = $Matches.Kb.ToUpperInvariant()
+                    $relative = Get-CbsSupplyRelativePath -Name $name
+                    if (-not $relative -or $known.ContainsKey("$update\$relative")) { continue }
+                    $item = Get-Item -LiteralPath (Join-Path $WindowsRoot $relative) -Force -ErrorAction SilentlyContinue
+                    if ($item -and -not $item.PSIsContainer -and $item.Length -gt 0) { continue }
+                    $known["$update\$relative"] = [pscustomobject]@{ Kb = $update; Name = $name; RelativePath = $relative }
+                }
+            }
+            finally { $reader.Dispose() }
+        }
+        $known.Values | Sort-Object Kb, RelativePath
+    }
+
+    function Expand-CbsSupplyEntry {
+        param([string]$Cabinet, [string]$Name, [string]$Folder)
+        $target = Join-Path $Folder $Name
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force -ErrorAction Stop }
+        $expand = Join-Path $env:SystemRoot 'System32\expand.exe'
+        & $expand -I "-F:$Name" $Cabinet $Folder | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($target)) { throw "Cannot extract $Name from $(Split-Path -Leaf $Cabinet)." }
+        return $target
+    }
+
+    function Get-CbsCabinetIdentity {
+        param([string]$Path, [string]$Kb, [switch]$RequireKb)
+        $xml = [xml]::new()
+        $xml.XmlResolver = $null
+        $xml.Load($Path)
+        $id = $xml.DocumentElement.SelectSingleNode("*[local-name()='assemblyIdentity']")
+        if (-not $id) { return }
+        if ($Kb) {
+            $package = $xml.DocumentElement.SelectSingleNode("*[local-name()='package']")
+            $identifier = if ($package) { $package.GetAttribute('identifier') }
+            if (($identifier -and $identifier -ne $Kb) -or ($RequireKb -and -not $identifier)) { return }
+        }
+        $language = $id.GetAttribute('language')
+        if ($language -eq 'neutral') { $language = '' }
+        '{0}~{1}~{2}~{3}~{4}' -f $id.GetAttribute('name'), $id.GetAttribute('publicKeyToken'),
+            $id.GetAttribute('processorArchitecture'), $language, $id.GetAttribute('version')
+    }
+
+    function New-CbsUpdateSupply {
+        param([object[]]$Missing, [string[]]$Source, [string]$Work)
+        $wanted = @{}
+        foreach ($entry in $Missing) {
+            $wanted[$entry.RelativePath] = $true
+            if ($entry.RelativePath -match '\.(mum|cat)$') {
+                $other = if ($Matches[1] -eq 'mum') { 'cat' } else { 'mum' }
+                $wanted[($entry.RelativePath -replace '\.(mum|cat)$', ".$other")] = $true
+            }
+        }
+        $supply = Join-Path $Work 'Supply'
+        $extract = Join-Path $Work 'Extract'
+        $null = New-Item -ItemType Directory -Path $supply, $extract -ErrorAction Stop
+        $cabinet = Join-Path $Work 'Donor.cab'
+        $cabs = @(foreach ($path in $Source) {
+                $sourceItem = Get-Item -LiteralPath $path -ErrorAction Stop
+                if ($sourceItem.PSProvider.Name -ne 'FileSystem') { throw 'Servicing sources must be filesystem paths.' }
+                if ($sourceItem.PSIsContainer) { Get-ChildItem -LiteralPath $sourceItem.FullName -Recurse -File -Filter '*.cab' -ErrorAction Stop }
+                elseif ($sourceItem.Extension -eq '.cab') { $sourceItem }
+                else { throw 'Servicing sources must be CAB files or folders containing CABs.' }
+            })
+        foreach ($cab in ($cabs | Sort-Object FullName -Unique)) {
+            Copy-Item -LiteralPath $cab.FullName -Destination $cabinet -Force -ErrorAction Stop
+            if (-not (Test-MicrosoftPackageSignature -Path $cabinet).Valid) {
+                Write-Warning "Skipping CAB without a valid Microsoft signature: $($cab.Name)"
+                continue
+            }
+            # The protected copy is reused for each CAB. Do not reuse the previous cabinet's index.
+            if ($script:CabinetListingCache) { $script:CabinetListingCache.Remove($cabinet) }
+            $entries = @(Get-CabinetEntries -CabPath $cabinet | ForEach-Object { $_ -replace '/', '\' })
+            $byLeaf = @{}
+            foreach ($entry in $entries) {
+                $leaf = ($entry -split '\\')[-1]
+                if ($byLeaf.ContainsKey($leaf)) { $byLeaf[$leaf] = '' }
+                else { $byLeaf[$leaf] = $entry }
+            }
+            foreach ($entry in $entries) {
+                $name = $entry -replace '^(?:WinSxS\\Manifests|Servicing\\Packages|WinSxS)\\', ''
+                $leaf = ($entry -split '\\')[-1]
+                $relative = Get-CbsSupplyRelativePath -Name $name
+                if ($relative -and $wanted.ContainsKey($relative) -and $byLeaf[$leaf]) {
+                    $file = Expand-CbsSupplyEntry -Cabinet $cabinet -Name $leaf -Folder $extract
+                    Copy-CbsSupplyFile -Source $file -Destination (Join-Path $supply $relative)
+                }
+            }
+            if ($byLeaf['update.mum'] -eq 'update.mum' -and $byLeaf['update.cat'] -eq 'update.cat') {
+                $mum = Expand-CbsSupplyEntry -Cabinet $cabinet -Name 'update.mum' -Folder $extract
+                $id = Get-CbsCabinetIdentity -Path $mum
+                foreach ($extension in 'mum', 'cat') {
+                    $relative = Get-CbsSupplyRelativePath -Name "$id.$extension"
+                    if ($relative -and $wanted.ContainsKey($relative)) {
+                        $file = if ($extension -eq 'mum') { $mum } else { Expand-CbsSupplyEntry -Cabinet $cabinet -Name 'update.cat' -Folder $extract }
+                        Copy-CbsSupplyFile -Source $file -Destination (Join-Path $supply $relative)
+                    }
+                }
+            }
+            if ($byLeaf['express.psf.cix.xml'] -eq 'express.psf.cix.xml') {
+                $indexPath = Expand-CbsSupplyEntry -Cabinet $cabinet -Name 'express.psf.cix.xml' -Folder $extract
+                $index = [xml]::new()
+                $index.XmlResolver = $null
+                $index.Load($indexPath)
+                foreach ($file in $index.GetElementsByTagName('File')) {
+                    $name = $file.GetAttribute('name')
+                    $relative = Get-CbsSupplyRelativePath -Name $name
+                    if (-not $relative -or -not $wanted.ContainsKey($relative)) { continue }
+                    $hash = $file.SelectSingleNode("*[local-name()='Hash']")
+                    if (-not $hash -or $hash.GetAttribute('value') -notmatch '^[0-9a-f]{64}$') { continue }
+                    $loose = Join-Path $cab.DirectoryName $name
+                    if (-not [IO.File]::Exists($loose)) { continue }
+                    if ((Get-FileHash -LiteralPath $loose -ErrorAction Stop).Hash -ne $hash.GetAttribute('value')) {
+                        Write-Warning "Ignoring loose servicing file that does not match the signed index: $name"
+                        continue
+                    }
+                    Copy-CbsSupplyFile -Source $loose -Destination (Join-Path $supply $relative) -ExpectedHash $hash.GetAttribute('value')
+                }
+            }
+        }
+        $unresolved = @($wanted.Keys | Where-Object { -not [IO.File]::Exists((Join-Path $supply $_)) } | Sort-Object)
+        return [pscustomobject]@{ Path = $supply; Files = @($wanted.Keys | Where-Object { $_ -notin $unresolved } | Sort-Object); Unresolved = $unresolved }
+    }
+
+    function Find-CbsUpdateExtraction {
+        param([string]$Scratch, [string]$Kb, [string]$Architecture, [int]$Depth = 5)
+        if ($Depth -le 0) { return }
+        $match = '^Windows[\d.]+-' + [regex]::Escape($Kb) + '-' + [regex]::Escape($Architecture) + '(?:[_-][a-z0-9-]+)?$'
+        $packageArch = if ($Architecture -eq 'x64') { 'amd64' } else { $Architecture }
+        foreach ($dir in @(Get-ChildItem -LiteralPath $Scratch -Directory -Force -ErrorAction SilentlyContinue)) {
+            if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $named = $dir.Name -match $match
+            $folderId = [guid]::Empty
+            if ($named -or [guid]::TryParse($dir.Name, [ref]$folderId)) {
+                $mum = Get-Item -LiteralPath (Join-Path $dir.FullName 'update.mum') -Force -ErrorAction SilentlyContinue
+                if ($mum -and -not $mum.PSIsContainer -and -not ($mum.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    # The file can appear before DISM has finished writing the XML.
+                    try { $identity = Get-CbsCabinetIdentity -Path $mum.FullName -Kb $Kb -RequireKb:(-not $named) }
+                    catch [System.IO.IOException], [System.Xml.XmlException] { $identity = '' }
+                    if ((Get-CbsSupplyRelativePath -Name "$identity.mum") -and ($identity -split '~')[2] -eq $packageArch) {
+                        [pscustomobject]@{ Path = $dir.FullName; Identity = $identity }
+                        continue
+                    }
+                }
+            }
+            Find-CbsUpdateExtraction -Scratch $dir.FullName -Kb $Kb -Architecture $Architecture -Depth ($Depth - 1)
+        }
+    }
+
+    function Publish-CbsUpdateSupply {
+        param($Supply, [string]$Destination)
+        foreach ($relative in $Supply.Files) {
+            $parent = $Destination
+            foreach ($part in ((Split-Path $relative -Parent) -split '\\')) {
+                $parent = Join-Path $parent $part
+                $node = Get-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue
+                if ($node -and (-not $node.PSIsContainer -or ($node.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+                    throw "Refusing an unexpected path in DISM scratch: $parent"
+                }
+            }
+            $target = Join-Path $Destination $relative
+            if (Test-Path -LiteralPath $target) { continue }
+            Copy-CbsSupplyFile -Source (Join-Path $Supply.Path $relative) -Destination $target
+        }
+    }
+
+    function Invoke-CbsOfflineUpdate {
+        param([string]$Image, [string]$Package, [string]$Kb, [string]$Architecture, $Supply, [string]$Scratch, [string]$Log)
+        $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\dism.exe'))
+        $start.Arguments = "/English /Image:$Image /Add-Package /PackagePath:`"$Package`" /PreventPending /NoRestart /Quiet /LogPath:`"$Log`" /ScratchDir:`"$Scratch`""
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.EnvironmentVariables['TEMP'] = $Scratch
+        $start.EnvironmentVariables['TMP'] = $Scratch
+        $process = [Diagnostics.Process]::Start($start)
+        $placed = $false
+        $identity = ''
+        $problem = $null
+        $nextReport = (Get-Date).AddMinutes(5)
+        try {
+            while (-not $process.WaitForExit(100)) {
+                if ((Get-Date) -ge $nextReport) {
+                    Write-Host "DISM is still servicing $Kb. Log: $Log" -ForegroundColor DarkGray
+                    $nextReport = $nextReport.AddMinutes(5)
+                }
+                if ($identity -or $problem) { continue }
+                try {
+                    $folders = @(Find-CbsUpdateExtraction -Scratch $Scratch -Kb $Kb -Architecture $Architecture)
+                    if ($folders.Count -gt 1) { throw 'DISM opened multiple matching target package folders.' }
+                    if ($folders.Count -eq 1) {
+                        $identity = $folders[0].Identity
+                        if ($Supply -and $Supply.Files.Count) {
+                            Publish-CbsUpdateSupply -Supply $Supply -Destination $folders[0].Path
+                            $placed = $true
+                        }
+                    }
+                }
+                catch { $problem = $_.Exception.Message }
+            }
+            return [pscustomobject]@{ ExitCode = $process.ExitCode; Placed = $placed; Identity = $identity; Problem = $problem }
+        }
+        finally {
+            # Do not let the caller clean up the packages and scratch while DISM uses them.
+            try { $process.WaitForExit() } finally { $process.Dispose() }
+        }
+    }
+
+    function Test-CbsUpdatePending {
+        param([string]$WindowsRoot)
+        if (Test-Path -LiteralPath (Join-Path $WindowsRoot 'WinSxS\pending.xml')) { return $true }
+        Invoke-WithHive 'SOFTWARE' {
+            $cbs = 'HKLM:\BROKENSOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
+            (Test-Path -LiteralPath "$cbs\RebootPending") -or
+                [bool](Get-ChildItem -LiteralPath "$cbs\PackagesPending" -ErrorAction SilentlyContinue | Select-Object -First 1)
+        }
+    }
+
+    function Get-CbsUpdateFilesStillMissing {
+        param([string]$WindowsRoot, [object[]]$Missing)
+        $Missing | Where-Object {
+            $file = Get-Item -LiteralPath (Join-Path $WindowsRoot $_.RelativePath) -ErrorAction SilentlyContinue
+            -not $file -or $file.PSIsContainer -or $file.Length -le 0
+        }
+    }
+
+    function Repair-CbsUpdateStore {
+        param([string]$Image, [string]$Kb, $Supply, [object[]]$Missing, [string]$Scratch, [string]$LogDirectory)
+        $windows = Join-Path $Image 'Windows'
+        if (Test-CbsUpdatePending -WindowsRoot $windows) {
+            throw 'The offline image has pending servicing actions. Boot the guest before another store repair.'
+        }
+        $restoreScratch = Join-Path $Scratch 'Restore'
+        $null = New-Item -ItemType Directory -Path $restoreScratch -ErrorAction Stop
+        $restore = Invoke-CbsDismHealth -Operation RestoreHealth -Image $Image -ScratchDir $restoreScratch `
+            -LogPath (Join-Path $LogDirectory 'Repair-UpdateStore.log') -Sources @($Supply.Path)
+        $left = @(Get-CbsUpdateFilesStillMissing -WindowsRoot $windows -Missing $Missing)
+        if (-not $restore.Success -or $left.Count) {
+            throw "Offline RestoreHealth did not restore all identified files for $Kb (DISM exit $($restore.Result.ExitCode); $($left.Count) still missing)."
+        }
+    }
+
+    function Invoke-CbsOfflineUpdateWithRepair {
+        param([string]$Image, [string]$Package, [string]$Kb, [string]$Architecture, $Supply,
+            [object[]]$Missing, [string]$Scratch, [string]$LogDirectory)
+        $log = Join-Path $LogDirectory 'Add-Package.log'
+        $first = Invoke-CbsOfflineUpdate -Image $Image -Package $Package -Kb $Kb -Architecture $Architecture -Supply $Supply -Scratch $Scratch -Log $log
+        $result = $first
+        $repaired = $false
+        $windows = Join-Path $Image 'Windows'
+        # Add-Package can return the raw Win32 store-corruption code or its HRESULT.
+        if ($first.ExitCode -in @(0x3712, [int]0x80073712, [int]0x800f0831) -and
+            @(Get-CbsUpdateFilesStillMissing -WindowsRoot $windows -Missing $Missing).Count) {
+            Write-ActionLog -Event 'ActionExecuted' -Details @{
+                Description = "DISM offline first attempt of $Kb"; Image = $Image; LogPath = $log
+                ExitCode = $first.ExitCode; SourceOffered = $first.Placed; SourceError = $first.Problem; Success = $false
+            }
+            Write-Host "The store rejected $Kb. Repairing the identified files with offline DISM before one retry..." -ForegroundColor Cyan
+            Repair-CbsUpdateStore -Image $Image -Kb $Kb -Supply $Supply -Missing $Missing -Scratch $Scratch -LogDirectory $LogDirectory
+            if (Test-CbsUpdatePending -WindowsRoot $windows) {
+                throw 'The offline store repair left servicing pending. Boot the guest before retrying the update.'
+            }
+            $repaired = $true
+            $retryScratch = Join-Path $Scratch 'Retry'
+            $null = New-Item -ItemType Directory -Path $retryScratch -ErrorAction Stop
+            $log = Join-Path $LogDirectory 'Add-Package-AfterRepair.log'
+            $result = Invoke-CbsOfflineUpdate -Image $Image -Package $Package -Kb $Kb -Architecture $Architecture -Supply $null -Scratch $retryScratch -Log $log
+        }
+        elseif ($first.ExitCode -eq 0 -and $first.Identity -and
+            @(Get-CbsUpdateFilesStillMissing -WindowsRoot $windows -Missing $Missing).Count) {
+            $installed = Get-WindowsPackage -Path $Image -PackageName $first.Identity -ErrorAction Stop
+            if ($installed.PackageState -eq 'Installed' -and -not (Test-CbsUpdatePending -WindowsRoot $windows)) {
+                Write-Host "$Kb is installed, but the identified files are still missing. Repairing the store without reinstalling the update..." -ForegroundColor Cyan
+                Repair-CbsUpdateStore -Image $Image -Kb $Kb -Supply $Supply -Missing $Missing -Scratch $Scratch -LogDirectory $LogDirectory
+                $repaired = $true
+            }
+        }
+        $identity = if ($result.Identity) { $result.Identity } elseif ($repaired) { $first.Identity }
+        return [pscustomobject]@{
+            ExitCode = $result.ExitCode; Placed = $result.Placed; Problem = $result.Problem
+            Identity = $identity; StoreRepaired = $repaired; LogPath = $log
+        }
+    }
+
+    function RepairOfflineServicingUpdate {
+        param([string]$Update, [string[]]$Source, [string[]]$Checkpoint)
+        if (-not $Source.Count) { throw '-ServicingSource is required. Supply signed repair CAB files or a folder containing them.' }
+        $targetPackage = Get-Item -LiteralPath $Update -ErrorAction Stop
+        $msuPattern = '^Windows[\d.]+-(?<Kb>KB\d{6,8})-(?<Arch>x64|arm64|x86)(?:[_.-][a-z0-9._-]+)?\.msu$'
+        if ($targetPackage.PSProvider.Name -ne 'FileSystem' -or $targetPackage.PSIsContainer -or $targetPackage.Name -notmatch $msuPattern) {
+            throw 'Supply the failed Microsoft Update Catalog MSU with its original Windows*-KB*-<arch>.msu filename.'
+        }
+        $kb = $Matches.Kb.ToUpperInvariant()
+        $arch = $Matches.Arch
+        $image = $script:WinDriveLetter.TrimEnd('\') + '\'
+        $windows = Join-Path $image 'Windows'
+        if ($image -notmatch '^[a-z]:\\$' -or $image.TrimEnd('\') -eq $env:SystemDrive -or
+            -not (Test-Path -LiteralPath (Join-Path $windows 'System32\Config\SOFTWARE') -PathType Leaf)) {
+            throw 'A selected offline Windows installation is required.'
+        }
+        if ((Get-UpdateCatalogArchitectureLabel -Architecture (Get-OfflineGuestProcessorArchitecture)) -ne $arch) {
+            throw "$($targetPackage.Name) does not match the offline Windows architecture."
+        }
+        $missing = @(Get-CbsMissingUpdateContent -WindowsRoot $windows -Kb $kb)
+        if (-not $missing.Count) {
+            Write-Warning "No exact missing files for $kb were found in recent offline CBS logs. The update was not retried."
+            return
+        }
+        if (Test-CbsUpdatePending -WindowsRoot $windows) {
+            throw 'The offline image has pending servicing actions. Boot it to finish them before retrying an update.'
+        }
+        $packages = @($targetPackage)
+        $packageKbs = @{$kb = $true}
+        foreach ($path in $Checkpoint) {
+            $file = Get-Item -LiteralPath $path -ErrorAction Stop
+            if ($file.PSProvider.Name -ne 'FileSystem' -or $file.PSIsContainer -or $file.Name -notmatch $msuPattern -or
+                $Matches.Arch -ne $arch -or $packageKbs.ContainsKey($Matches.Kb)) {
+                throw 'Each checkpoint must be a distinct Microsoft Update Catalog MSU for the same architecture.'
+            }
+            $packageKbs[$Matches.Kb] = $true
+            $packages += $file
+        }
+        $required = [int64](($packages | Measure-Object -Property Length -Sum).Sum) * 3 + 4GB
+        $disk = Get-SystemFileScratchRoot -RequiredBytes $required -ExcludeDiskNumbers @($script:DiskNumber)
+        if (-not $disk -or -not $disk.Sufficient) { throw 'Insufficient rescue-host scratch space for offline update servicing.' }
+        if ([IO.DriveInfo]::new($image).AvailableFreeSpace -lt 14GB) { throw 'Offline update servicing requires at least 14 GB free on the guest Windows volume.' }
+        if (-not (Confirm-CriticalOperation -Operation "Retry $kb on the offline Windows image $image" -Details @"
+DISM will install the specified update and any supplied checkpoints. Exact CBS
+repair files will be offered to DISM in rescue-host scratch, not copied into
+the guest store by this script. If DISM reports store corruption, it will try
+to restore the identified files before retrying the update once. If the update
+installs without repairing them, it will repair the store without reinstalling
+the update. A guest boot can be required to finish.
+"@)) { return }
+
+        $work = Join-Path $disk.Root ('RepairAzVMDisk-servicing-' + [guid]::NewGuid().ToString('N'))
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+        $null = New-Item -ItemType Directory -Path $work -ErrorAction Stop
+        Set-Acl -LiteralPath $work -AclObject $acl -ErrorAction Stop
+        $bundle = Join-Path $work 'Packages'
+        $scratch = Join-Path $work 'Scratch'
+        $backup = Join-Path $work 'Backup'
+        try {
+            $null = New-Item -ItemType Directory -Path $bundle, $scratch, $backup -ErrorAction Stop
+            foreach ($file in $packages) {
+                $copy = Join-Path $bundle $file.Name
+                Copy-Item -LiteralPath $file.FullName -Destination $copy -ErrorAction Stop
+                if (-not (Test-MicrosoftPackageSignature -Path $copy).Valid) { throw "$($file.Name) does not have a valid Microsoft signature." }
+            }
+            $supply = New-CbsUpdateSupply -Missing $missing -Source $Source -Work $work
+            if ($supply.Unresolved.Count) {
+                throw "No verified source for $($supply.Unresolved.Count) required file(s); update not retried. Missing: $(($supply.Unresolved | Select-Object -First 12) -join ', ')"
+            }
+            foreach ($hive in 'SOFTWARE', 'COMPONENTS') {
+                $config = Join-Path $windows 'System32\Config'
+                foreach ($name in $hive, "$hive.LOG1", "$hive.LOG2") {
+                    $file = Join-Path $config $name
+                    if ($name -eq $hive -or [IO.File]::Exists($file)) {
+                        Copy-CbsSupplyFile -Source $file -Destination (Join-Path $backup $name)
+                    }
+                }
+            }
+            Write-Host "Retrying $kb offline with $($supply.Files.Count) exact repair file(s)..." -ForegroundColor Cyan
+            $result = Invoke-CbsOfflineUpdateWithRepair -Image $image -Package (Join-Path $bundle $targetPackage.Name) `
+                -Kb $kb -Architecture $arch -Supply $supply -Missing $missing -Scratch $scratch -LogDirectory $work
+            Write-ActionLog -Event 'ActionExecuted' -Details @{
+                Description = "DISM offline retry of $kb"; Image = $image; LogPath = $result.LogPath
+                ExitCode = $result.ExitCode; SourceOffered = $result.Placed; SourceError = $result.Problem
+                StoreRepaired = $result.StoreRepaired
+                Success = ($result.Placed -or $result.StoreRepaired) -and $result.ExitCode -in @(0, 3010)
+            }
+            if ($result.ExitCode -notin @(0, 3010)) { throw ('DISM Add-Package failed: 0x{0:x8}. {1}' -f $result.ExitCode, $result.Problem) }
+            if (-not ($result.Placed -or $result.StoreRepaired) -or -not $result.Identity) {
+                throw "DISM did not expose a matching package extraction folder for $kb. Repair not verified. $($result.Problem)"
+            }
+            $installed = Get-WindowsPackage -Path $image -PackageName $result.Identity -ErrorAction Stop
+            if ($installed.PackageState -notin @('Installed', 'InstallPending')) {
+                throw "DISM returned success, but the target package state is '$($installed.PackageState)'. Repair not verified."
+            }
+            $left = @(Get-CbsUpdateFilesStillMissing -WindowsRoot $windows -Missing $missing)
+            if ($result.ExitCode -eq 3010 -or $installed.PackageState -eq 'InstallPending' -or (Test-CbsUpdatePending -WindowsRoot $windows)) {
+                if ($left.Count) {
+                    Write-Warning "$kb has pending servicing and $($left.Count) required file(s) are still missing. Boot the guest to finish servicing and recheck the store; repair not verified."
+                }
+                else {
+                    Write-Warning "$kb has pending servicing. Boot the guest, use 'Update and restart' there if offered, and verify the installed update."
+                }
+                return
+            }
+            if ($left.Count) { throw "DISM returned success, but $($left.Count) required file(s) are still missing. Repair not verified." }
+            Write-Host "${kb}: offline servicing completed and the previously missing files are present." -ForegroundColor Green
+        }
+        finally {
+            foreach ($path in $bundle, $scratch, (Join-Path $work 'Supply'), (Join-Path $work 'Extract')) {
+                if (Test-Path -LiteralPath $path -PathType Container) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+            Remove-Item -LiteralPath (Join-Path $work 'Donor.cab') -Force -ErrorAction SilentlyContinue
+            Write-Host "Offline servicing logs and any hive backups: $work" -ForegroundColor Cyan
+        }
+    }
+
+    function ConvertFrom-CbsPayloadScan {
+        param([string]$Text)
+        $totals = [regex]::Matches($Text, '(?im)\bTotal Detected Corruption:\s*(\d+)\b')
+        if ($totals.Count -eq 0) { return }
+        $last = $totals[$totals.Count - 1]
+        $start = if ($totals.Count -gt 1) { $totals[$totals.Count - 2].Index } else { 0 }
+        $section = $Text.Substring($start, $last.Index - $start)
+        $operationResult = [regex]::Matches($section, '(?im)\bOperation result:\s*(0x[0-9a-f]+)\b')
+        $repaired = [regex]::Match($Text.Substring($last.Index), '(?im)\bTotal Repaired Corruption:\s*(\d+)\b')
+        $items = @{}
+        $fixed = @{}
+        $metadata = @{}
+        foreach ($line in ($section -split '\r?\n')) {
+            if ($line -match '(?i)\b(?<Kind>CSI Manifest|CBS (?:Manifest|MUM|Catalog)) (?:Corrupt|Missing)\s+(?:\([a-z]\)\s+)?(?:(?<Fixed>\(Fixed\))\s+)?(?<Name>[a-z0-9_.~-]+)(?:\s|$)') {
+                $name = $Matches.Name
+                $wasFixed = [bool]$Matches.Fixed
+                if ($name -notmatch '\.(manifest|mum|cat)$') {
+                    $name += switch ($Matches.Kind) { 'CSI Manifest' { '.manifest' } 'CBS Catalog' { '.cat' } default { '.mum' } }
+                }
+                $path = Get-CbsSupplyRelativePath -Name $name
+                if ($path -and ($path.StartsWith('Servicing\') -or $path.StartsWith('WinSxS\Manifests\'))) {
+                    if ($wasFixed) {
+                        $fixed[$name] = $true
+                        $metadata.Remove($name)
+                    }
+                    elseif (-not $fixed.ContainsKey($name)) {
+                        $version = Get-ComponentIdentityVersion -Name $name
+                        if (-not $version -and $name -match '~(?<Version>\d+\.\d+\.\d+\.\d+)\.(?:mum|cat)$') {
+                            $version = [version]$Matches.Version
+                            if ($version.Major -ge 7600) { $version = [version]"10.0.$($version.Major).$($version.Minor)" }
+                        }
+                        $metadata[$name] = [pscustomobject]@{ Key = $name; Name = $name; Version = $version; Kb = '' }
+                    }
+                }
+                continue
+            }
+            if ($line -notmatch '(?i)\bCSI Payload (?:Corrupt|File Missing|Missing)\s+(?:\([a-z]\)\s+)?(?:(?<Fixed>\(Fixed\))\s+)?(?<Component>[a-z0-9_.-]+)\\(?<File>[a-z0-9][a-z0-9_.-]*)(?:\s|$)') { continue }
+            $component = $Matches.Component
+            $file = $Matches.File
+            $wasFixed = [bool]$Matches.Fixed
+            if ($file -match '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)|\.$') { continue }
+            $version = Get-ComponentIdentityVersion -Name $component
+            if (-not $version -or -not (Split-ComponentIdentity -Name $component)) { continue }
+            $key = "$component\$file"
+            if ($wasFixed) {
+                $fixed[$key] = $true
+                $items.Remove($key)
+            }
+            elseif (-not $fixed.ContainsKey($key)) {
+                $items[$key] = [pscustomobject]@{ Key = $key; Component = $component; File = $file; Version = $version; Kb = '' }
+            }
+        }
+        return [pscustomobject]@{
+            Total = [int]$last.Groups[1].Value
+            Repaired = if ($repaired.Success) { [int]$repaired.Groups[1].Value } else { 0 }
+            OperationResult = if ($operationResult.Count) { $operationResult[$operationResult.Count - 1].Groups[1].Value } else { '' }
+            Payloads = @($items.Values | Sort-Object Key)
+            Metadata = @($metadata.Values | Sort-Object Key)
+        }
+    }
+
+    function Get-CbsRepairReleaseIndex {
+        param([string]$Html)
+        $index = @{}
+        foreach ($row in [regex]::Matches($Html, '(?is)<tr\b[^>]*>.*?</tr>')) {
+            $build = [regex]::Match($row.Value, '(?i)<td\b[^>]*>\s*(\d{4,5}\.\d+)\s*</td>')
+            $kb = [regex]::Matches($row.Value, '(?i)>\s*(KB\d{6,8})\s*<')
+            if (-not $build.Success -or $kb.Count -ne 1) { continue }
+            $key = $build.Groups[1].Value
+            $value = $kb[0].Groups[1].Value.ToUpperInvariant()
+            if ($index.ContainsKey($key) -and $index[$key] -ne $value) { $index[$key] = '' }
+            else { $index[$key] = $value }
+        }
+        return $index
+    }
+
+    function Get-CbsGuestReleaseIndex {
+        param($Identity, [hashtable]$Run)
+        if ($Run -and $Run.ContainsKey('ReleaseIndex')) { return $Run.ReleaseIndex }
+        $page = if ($Identity.InstallationType -ne 'Client') { 'windows-server-release-info' }
+        elseif ([int]$Identity.Build -ge 22000) { 'windows11-release-information' }
+        else { 'release-information' }
+        $index = @{}
+        try {
+            $html = Invoke-CatalogHttpRequest -Uri "https://learn.microsoft.com/en-us/windows/release-health/$page"
+            $index = Get-CbsRepairReleaseIndex -Html $html
+        }
+        catch { Write-Warning "Unable to read Microsoft release history: $(Get-InnermostExceptionMessage $_.Exception)" }
+        if ($null -ne $Run) { $Run.ReleaseIndex = $index }
+        return $index
+    }
+
+    function Set-CbsRepairPayloadKb {
+        param([object[]]$Payloads, $Identity, [string]$WinRoot, [string]$Architecture, [hashtable]$Run)
+        $rollups = @(Get-GuestRollupPackages -WinRoot $WinRoot | Where-Object {
+                $_.Kb -and $_.Version -and $_.Architecture -and
+                (Get-UpdateCatalogArchitectureLabel -Architecture $_.Architecture) -eq $Architecture
+            })
+        $history = $null
+        foreach ($group in ($Payloads | Group-Object Version)) {
+            $v = $group.Group[0].Version
+            if (-not $v) { continue }
+            $sameFamily = ([string]$v.Build -eq $Identity.Build -or
+                "$($Identity.Build):$($v.Build)" -match '^(1904[4-5]:19041|22631:22621|26200:26100)$')
+            if (-not $sameFamily -or $v.Revision -le 1) { continue }
+            $kb = @($rollups | Where-Object {
+                    $_.Ubr -eq $v.Revision -and $_.Version.Major -in @([int]$Identity.Build, $v.Build)
+                } | Select-Object -ExpandProperty Kb -Unique)
+            if ($kb.Count -ne 1) {
+                if ($null -eq $history) { $history = Get-CbsGuestReleaseIndex -Identity $Identity -Run $Run }
+                $kb = @($history["$($Identity.Build).$($v.Revision)"] | Where-Object { $_ })
+            }
+            if ($kb.Count -eq 1) {
+                foreach ($item in $group.Group) { $item.Kb = $kb[0] }
+            }
+        }
+    }
+
+    function Open-CbsMicrosoftMediaResponse {
+        param([uri]$Uri)
+        Enable-CatalogTls
+        for ($redirect = 0; $redirect -le 8; $redirect++) {
+            if (-not $Uri.IsAbsoluteUri -or $Uri.Scheme -ne 'https' -or $Uri.Port -ne 443 -or $Uri.UserInfo -or
+                ($Uri.Host -ne 'aka.ms' -and $Uri.Host -notmatch '(^|\.)microsoft\.com$')) {
+                throw 'Refusing Windows installation media from a non-Microsoft HTTPS endpoint.'
+            }
+            $request = [System.Net.HttpWebRequest]::Create($Uri)
+            $request.AllowAutoRedirect = $false
+            $request.Proxy = Get-CatalogWebProxy
+            $request.UserAgent = 'Repair-AzVMDisk'
+            $request.Timeout = 60000
+            $request.ReadWriteTimeout = 120000
+            $response = $request.GetResponse()
+            if ([int]$response.StatusCode -eq 200) { return $response }
+            try {
+                if ([int]$response.StatusCode -notin @(301, 302, 303, 307, 308) -or -not $response.Headers['Location']) {
+                    throw "Microsoft media request returned HTTP $([int]$response.StatusCode)."
+                }
+                $Uri = [uri]::new($Uri, $response.Headers['Location'])
+            }
+            finally { $response.Close() }
+        }
+        throw 'Microsoft media download exceeded the supported redirect chain.'
+    }
+
+    function Find-CbsMicrosoftServerIso {
+        param([string]$Html, [int]$Year, [string]$Language)
+        $urls = foreach ($anchor in [regex]::Matches($Html, '(?is)<a\b[^>]*>')) {
+            $label = [regex]::Match($anchor.Value, '(?i)\saria-label\s*=\s*["'']([^"'']+)["'']')
+            $href = [regex]::Match($anchor.Value, '(?i)\shref\s*=\s*["'']([^"'']+)["'']')
+            if (-not $label.Success -or -not $href.Success) { continue }
+            $name = [System.Net.WebUtility]::HtmlDecode($label.Groups[1].Value)
+            if ($name -notmatch "\bWindows Server $Year\b.*\bISO\b.*\((?<Culture>[a-zA-Z0-9-]+)\)\s*$" -or
+                $Matches.Culture -ne $Language) { continue }
+            $url = [System.Net.WebUtility]::HtmlDecode($href.Groups[1].Value)
+            if ($url -match '^https://(?:go\.microsoft\.com/fwlink(?:/|\?)|aka\.ms/)') { $url }
+        }
+        $unique = @($urls | Select-Object -Unique)
+        if ($unique.Count -eq 1) { return $unique[0] }
+    }
+
+    function Get-CbsGuestUiLanguage {
+        $image = $script:WinDriveLetter.TrimEnd('\') + '\'
+        $result = Invoke-NativeCommandLogged -Description 'DISM Get-Intl (donor selection)' -Details @{ Image = $image } -ScriptBlock {
+            & dism.exe "/Image:$image" /Get-Intl /English
+        }
+        if ($result.Success) {
+            $m = [regex]::Match(($result.Output -join "`n"), '(?im)^\s*Default system UI language\s*:\s*([a-z0-9-]+)\s*$')
+            if ($m.Success) { return $m.Groups[1].Value }
+        }
+    }
+
+    function Save-CbsDonorIso {
+        param($Identity, [string]$Architecture, [string]$Language, [string]$Destination, [int64]$MaxBytes)
+        $years = @{ '14393' = 2016; '17763' = 2019; '20348' = 2022; '26100' = 2025 }
+        if ($Identity.InstallationType -notmatch '^Server(?: Core)?$' -or $Architecture -ne 'x64' -or
+            -not $years.ContainsKey($Identity.Build)) {
+            throw 'Automatic media download covers x64 Windows Server 2016, 2019, 2022 and 2025. Specify compatible ISO or WIM media with -RepairSource for this image.'
+        }
+        $year = $years[$Identity.Build]
+        $page = Open-CbsMicrosoftMediaResponse -Uri "https://www.microsoft.com/en-us/evalcenter/download-windows-server-$year"
+        try {
+            $reader = [System.IO.StreamReader]::new($page.GetResponseStream())
+            try { $html = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        }
+        finally { $page.Close() }
+        $url = Find-CbsMicrosoftServerIso -Html $html -Year $year -Language $Language
+        if (-not $url) { throw "Microsoft Evaluation Center did not expose a unique Windows Server $year ISO for $Language." }
+        $response = Open-CbsMicrosoftMediaResponse -Uri $url
+        try {
+            $length = $response.ContentLength
+            if ($response.ResponseUri.AbsolutePath -notmatch '\.iso$' -or $length -lt 100MB) {
+                throw 'Microsoft did not return a complete, size-known installation ISO.'
+            }
+            if ($length -gt $MaxBytes) { throw 'The Windows ISO will not fit alongside the donor on the rescue scratch volume.' }
+            Write-Host ("Downloading official Windows Server {0} installation media ({1}, {2:N1} GB)..." -f $year, $Language, ($length / 1GB)) -ForegroundColor Cyan
+            $file = [System.IO.File]::Open($Destination, 'CreateNew', 'Write', 'None')
+            try { $response.GetResponseStream().CopyTo($file) } finally { $file.Dispose() }
+            if ((Get-Item -LiteralPath $Destination).Length -ne $length) { throw 'The Windows ISO download was truncated.' }
+        }
+        finally { $response.Close() }
+    }
+
+    function Select-CbsDonorImage {
+        param([object[]]$Images, $Identity, [string]$Architecture, [string]$Language)
+        $architectureValues = switch ($Architecture) {
+            'x64' { @('9', 'amd64', 'x64') }
+            'ARM64' { @('12', 'arm64') }
+            'x86' { @('0', 'x86', 'i386') }
+        }
+        $wantedEdition = $Identity.EditionID -replace '^((?:ServerStandard|ServerDatacenter)(?:ACor|Cor)?)Eval$', '$1'
+        $matches = @(foreach ($image in $Images) {
+            try { $version = [version]$image.Version } catch { continue }
+            $languages = @($image.Languages | ForEach-Object { ([string]$_).Split(' ')[0] })
+            if ($version.Build -ne [int]$Identity.Build -or [string]$image.Architecture -notin $architectureValues -or
+                $image.InstallationType -ne $Identity.InstallationType -or $Language -notin $languages) { continue }
+            $edition = $image.EditionId -replace '^((?:ServerStandard|ServerDatacenter)(?:ACor|Cor)?)Eval$', '$1'
+            if ($edition -ne $wantedEdition) { continue }
+            [pscustomobject]@{
+                Image = $image
+                Rank = if ($image.EditionId -eq $Identity.EditionID) { 0 } else { 1 }
+            }
+        })
+        $ranked = @($matches | Sort-Object Rank)
+        if ($ranked.Count -eq 0 -or ($ranked.Count -gt 1 -and $ranked[0].Rank -eq $ranked[1].Rank)) {
+            throw 'Expected one Windows image matching the guest build, edition, installation type, architecture, and UI language.'
+        }
+        return $ranked[0].Image
+    }
+
+    function Get-CbsDonorUpdatePlan {
+        param([object[]]$Payloads, $Identity, [hashtable]$ReleaseIndex, [int]$BaseRevision)
+        $exact = @{}
+        foreach ($item in $Payloads) {
+            if (-not $item.Version) { continue }
+            $rev = $item.Version.Revision
+            if ($rev -le $BaseRevision -or $item.Kb -notmatch '^KB\d{6,8}$') { continue }
+            $exact[$item.Kb] = [pscustomobject]@{ Kb = $item.Kb; Revision = $rev }
+        }
+        $minimum = [Math]::Max($BaseRevision + 1, [int](($Payloads.Version.Revision | Measure-Object -Maximum).Maximum))
+        $guestRevision = 0
+        $null = [int]::TryParse([string]$Identity.Ubr, [ref]$guestRevision)
+        $minimum = [Math]::Max($minimum, $guestRevision)
+        $family = '^' + [regex]::Escape([string]$Identity.Build) + '\.(?<Revision>\d+)$'
+        $fallback = foreach ($key in $ReleaseIndex.Keys) {
+            if ($key -notmatch $family -or [int]$Matches.Revision -lt $minimum) { continue }
+            $revision = [int]$Matches.Revision
+            $kb = $ReleaseIndex[$key]
+            if ($kb -notmatch '^KB\d{6,8}$' -or $exact.ContainsKey($kb)) { continue }
+            [pscustomobject]@{ Kb = $kb; Revision = $revision }
+        }
+        return [pscustomobject]@{
+            Exact = @($exact.Values | Sort-Object Revision)
+            Fallback = @($fallback | Sort-Object Revision)
+        }
+    }
+
+    function Get-CbsDonorPrerequisiteKb {
+        param($Identity, [string]$Architecture)
+        if ($Identity.Build -eq '17763') { return 'KB5005112' }
+        if ($Identity.Build -ne '14393') { return }
+        $product = Get-UpdateCatalogProductPattern -Build $Identity.Build -InstallationType $Identity.InstallationType
+        $term = 'Servicing Stack Update for Windows Server 2016'
+        $html = Invoke-CatalogHttpRequest -Uri ('https://www.catalog.update.microsoft.com/Search.aspx?q=' + [uri]::EscapeDataString($term))
+        $rows = (Select-UpdateCatalogRow -Html $html -ProductPattern $product -ArchitectureLabel $Architecture).All
+        $matches = foreach ($row in $rows) {
+            if ($row.Title -match ('^(?<Month>\d{4}-\d\d) Servicing Stack Update.*' + $product + '.*\b' + $Architecture + '-based.*\((?<Kb>KB\d{6,8})\)')) {
+                [pscustomobject]@{ Date = $Matches.Month; Kb = $Matches.Kb }
+            }
+        }
+        return ($matches | Sort-Object Date -Descending | Select-Object -First 1 -ExpandProperty Kb)
+    }
+
+    function Get-CbsDonorPackage {
+        param(
+            [string]$Kb, $Identity, [string]$Architecture, [hashtable]$Run,
+            [switch]$ServicingStack
+        )
+        $product = Get-UpdateCatalogProductPattern -Build $Identity.Build -InstallationType $Identity.InstallationType
+        if (-not $product) { return }
+        if ([int]$Identity.Build -lt 26100 -or $ServicingStack) {
+            $package = Get-RepairUpdatePackage -Kb $Kb -ProductPattern $product -ArchitectureLabel $Architecture -Run $Run -ForComponentStore
+            if ($package -and -not (Test-MicrosoftPackageSignature -Path $package).Valid) {
+                throw "$Kb does not have a valid Microsoft package signature."
+            }
+            return $package
+        }
+
+        # DISM finds the prerequisite checkpoints beside the target MSU.
+        $directory = Join-Path $Run.DonorWorkDir "Packages\$Kb"
+        $html = Invoke-CatalogHttpRequest -Uri ('https://www.catalog.update.microsoft.com/Search.aspx?q=' + [uri]::EscapeDataString($Kb))
+        $row = (Select-UpdateCatalogRow -Html $html -Kb $Kb -ProductPattern $product -ArchitectureLabel $Architecture).Selected
+        if (-not $row) { return }
+        $urls = @(Get-UpdateCatalogDownloadUrls -UpdateId $row.UpdateId | Where-Object { $_ -match '\.msu$' } | Select-Object -Unique)
+        $targets = @($urls | Where-Object { $_ -match ('(?i)' + [regex]::Escape($Kb) + '(?!\d)') })
+        if ($targets.Count -ne 1) { throw "Could not uniquely select the target MSU for $Kb." }
+        $null = New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop
+        $names = @{}
+        $targetPath = ''
+        foreach ($url in $urls) {
+            if (-not (Test-MicrosoftDownloadUrl -Url $url)) { throw "Refusing a non-Microsoft checkpoint download for $Kb." }
+            $name = [System.IO.Path]::GetFileName(([uri]$url).AbsolutePath)
+            if ($name -notmatch '^[a-zA-Z0-9._-]+\.msu$' -or $names.ContainsKey($name)) { throw "Ambiguous checkpoint filename for $Kb." }
+            $names[$name] = $true
+            $path = Join-Path $directory $name
+            $cached = if ($url -eq $targets[0]) { $Run.DownloadedMsu[$Kb] } else { '' }
+            $needed = if ($cached) { (Get-Item -LiteralPath $cached -ErrorAction Stop).Length } else { Get-RemoteContentLength -Url $url }
+            $disk = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($directory))
+            if ($needed -le 0 -or $disk.AvailableFreeSpace -lt ($needed + 4GB)) { throw "Insufficient measured space for the $Kb checkpoint bundle." }
+            if ($cached) { Copy-Item -LiteralPath $cached -Destination $path -ErrorAction Stop }
+            else {
+                Write-Host "Downloading signed donor checkpoint package $name..." -ForegroundColor Cyan
+                $client = [System.Net.WebClient]::new()
+                try { $client.Proxy = Get-CatalogWebProxy; $client.DownloadFile($url, $path) }
+                finally { $client.Dispose() }
+            }
+            if (-not (Test-MicrosoftPackageSignature -Path $path).Valid) {
+                throw "A $Kb checkpoint package does not have a valid Microsoft signature."
+            }
+            if ($url -eq $targets[0]) { $targetPath = $path }
+        }
+        return $targetPath
+    }
+
+    function Copy-CbsDonorPayloads {
+        param([object[]]$Payloads, [string]$WindowsRoot, [string]$StagePath)
+        foreach ($item in $Payloads) {
+            if ($item.Name) {
+                $relative = Get-CbsSupplyRelativePath -Name $item.Name
+                if (-not $relative -or $item.Key -ne $item.Name) { continue }
+                $candidate = Get-Item -LiteralPath (Join-Path $WindowsRoot $relative) -Force -ErrorAction SilentlyContinue
+                if (-not $candidate -or $candidate.PSIsContainer -or $candidate.Length -le 0 -or
+                    ($candidate.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                $path = Join-Path $StagePath $relative
+                Copy-CbsSupplyFile -Source $candidate.FullName -Destination $path
+                $item.Key
+                continue
+            }
+            if ($item.Component -notmatch '^[a-z0-9_.-]+$' -or $item.File -notmatch '^[a-z0-9][a-z0-9_.-]*$' -or
+                $item.File -match '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)|\.$' -or
+                $item.Key -ne "$($item.Component)\$($item.File)" -or
+                (Get-ComponentIdentityVersion -Name $item.Component) -ne $item.Version -or
+                -not (Split-ComponentIdentity -Name $item.Component)) { continue }
+            $component = Join-Path $WindowsRoot "WinSxS\$($item.Component)"
+            $manifest = Join-Path $WindowsRoot "WinSxS\Manifests\$($item.Component).manifest"
+            $directory = Get-Item -LiteralPath $component -Force -ErrorAction SilentlyContinue
+            if (-not $directory -or -not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                -not (Test-Path -LiteralPath $manifest -PathType Leaf)) { continue }
+            $candidate = Get-Item -LiteralPath (Join-Path $component $item.File) -Force -ErrorAction SilentlyContinue
+            if (-not $candidate -or $candidate.PSIsContainer -or $candidate.Length -le 0 -or
+                ($candidate.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+
+            $destination = Join-Path $StagePath "WinSxS\$($item.Component)"
+            $null = New-Item -ItemType Directory -Path $destination -Force -ErrorAction Stop
+            $path = Join-Path $destination $item.File
+            $hash = (Get-FileHash -LiteralPath $candidate.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+            Copy-Item -LiteralPath $candidate.FullName -Destination $path -ErrorAction Stop
+            if ((Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $hash) {
+                Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+                throw "Copy verification failed for donor payload $($item.Key)."
+            }
+            # The target's own CBS manifests validate the payload bytes during RestoreHealth.
+            Write-Verbose "Staged exact donor component payload $($item.Key)."
+            $item.Key
+        }
+    }
+
+    function Invoke-CbsDonorDism {
+        param([string]$Description, [string[]]$Arguments, [string]$LogPath, [string]$Scratch)
+        $command = $Arguments + @("/ScratchDir:$Scratch", "/LogPath:$LogPath", '/English')
+        $result = Invoke-NativeCommandLogged -Description $Description -Details @{ LogPath = $LogPath } -AcceptedExitCodes @(0, 3010) -ScriptBlock {
+            & dism.exe @command
+        }
+        $result.Output | Where-Object { $_ -notmatch '^\s*\[[= ]*\d+(?:\.\d+)?%[= ]*\]' } | Out-Host
+        return $result
+    }
+
+    function New-CbsDonorRepairSource {
+        param($Source, $Identity, [string]$Architecture, [string]$BaseSource, [hashtable]$Run, [string]$LogDirectory)
+        $pending = @($Source.Unresolved | Where-Object { $_ })
+        if ($pending.Count -eq 0) { return $Source }
+        $stage = $Source.Path
+        $providedWim = $BaseSource -match '^wim:(?<Path>.+\.(?:wim|esd)):(?<Index>[1-9]\d*)$'
+        $wim = if ($providedWim) { $Matches.Path } else { '' }
+        $index = if ($providedWim) { [int]$Matches.Index } else { 0 }
+        $iso = ''
+        $donor = ''
+        $dismScratch = ''
+        try {
+            $language = Get-CbsGuestUiLanguage
+            if (-not $language -or -not $Identity.EditionID) { throw 'Could not identify the offline edition and default UI language for donor selection.' }
+            $scratch = Get-SystemFileScratchRoot -RequiredBytes 24GB -ExcludeDiskNumbers @($script:DiskNumber)
+            if (-not $scratch -or -not $scratch.Sufficient) { throw 'An automatic donor needs at least 24 GB of free rescue-host scratch space.' }
+            $Run.DonorWorkDir = Join-Path $scratch.Root ('RepairAzVMDisk-cbs-donor-' + [guid]::NewGuid().ToString('N'))
+            $null = New-Item -ItemType Directory -Path $Run.DonorWorkDir -ErrorAction Stop
+            if (-not $stage) { $stage = Join-Path $Run.DonorWorkDir 'Source' }
+            if (-not $Run.WorkDir) {
+                $Run.WorkDir = Join-Path $Run.DonorWorkDir 'Catalog'
+                $null = New-Item -ItemType Directory -Path $Run.WorkDir -ErrorAction Stop
+            }
+            $donor = Join-Path $Run.DonorWorkDir 'Offline'
+            $dismScratch = Join-Path $Run.DonorWorkDir 'Scratch'
+            $null = New-Item -ItemType Directory -Path $donor, $dismScratch -ErrorAction Stop
+            Write-Host "Building a disposable $($Identity.ProductName) repair donor for $($pending.Count) unresolved payload(s)..." -ForegroundColor Cyan
+            if (-not $providedWim) {
+                $isoPath = Join-Path $Run.DonorWorkDir 'Windows.iso'
+                Save-CbsDonorIso -Identity $Identity -Architecture $Architecture -Language $language -Destination $isoPath -MaxBytes ($scratch.Free - 18GB)
+                $mounted = Mount-DiskImage -ImagePath $isoPath -Access ReadOnly -PassThru -ErrorAction Stop
+                $iso = $isoPath
+                $wims = @(foreach ($volume in ($mounted | Get-Volume | Where-Object DriveLetter)) {
+                    foreach ($name in 'install.wim','install.esd') {
+                        $candidate = "$($volume.DriveLetter):\sources\$name"
+                        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate }
+                    }
+                })
+                if ($wims.Count -ne 1) { throw 'Official media did not contain exactly one install.wim or install.esd.' }
+                $wim = $wims[0]
+            }
+            $images = if ($providedWim) { Get-WindowsImage -ImagePath $wim -Index $index -ErrorAction Stop }
+            else {
+                foreach ($entry in (Get-WindowsImage -ImagePath $wim -ErrorAction Stop)) {
+                    Get-WindowsImage -ImagePath $wim -Index $entry.ImageIndex -ErrorAction Stop
+                }
+            }
+            $image = Select-CbsDonorImage -Images @($images) -Identity $Identity -Architecture $Architecture -Language $language
+            $size = [int64]$image.ImageSize
+            $drive = [System.IO.DriveInfo]::new($scratch.Root)
+            if ($size -le 0 -or $drive.AvailableFreeSpace -lt ($size + 5GB)) { throw 'The rescue scratch volume cannot hold the applied image and servicing workspace.' }
+            $donorWim = Join-Path $Run.DonorWorkDir 'Donor.wim'
+            $exported = Invoke-CbsDonorDism -Description 'DISM export clean donor image' -LogPath (Join-Path $LogDirectory 'donor-export.log') -Scratch $dismScratch `
+                -Arguments @('/Export-Image', "/SourceImageFile:$wim", "/SourceIndex:$($image.ImageIndex)", "/DestinationImageFile:$donorWim", '/Compress:fast', '/CheckIntegrity')
+            if (-not $exported.Success) { throw "Could not export the clean donor image (DISM exit $($exported.ExitCode))." }
+            if ($iso) {
+                Dismount-DiskImage -ImagePath $iso -ErrorAction Stop | Out-Null
+                Remove-Item -LiteralPath $iso -Force -ErrorAction Stop
+                $iso = ''
+            }
+            $Run.DonorMountActive = $true
+            $mountedDonor = Invoke-CbsDonorDism -Description 'DISM mount clean donor image' -LogPath (Join-Path $LogDirectory 'donor-mount.log') -Scratch $dismScratch `
+                -Arguments @('/Mount-Image', "/ImageFile:$donorWim", '/Index:1', "/MountDir:$donor", '/CheckIntegrity')
+            $windows = Join-Path $donor 'Windows'
+            if (-not $mountedDonor.Success -or -not (Test-Path -LiteralPath (Join-Path $windows 'WinSxS') -PathType Container)) {
+                throw "Could not mount the clean donor image (DISM exit $($mountedDonor.ExitCode))."
+            }
+            $found = @(Copy-CbsDonorPayloads -Payloads $pending -WindowsRoot $windows -StagePath $stage)
+            $pending = @($pending | Where-Object { $_.Key -notin $found })
+            if ($pending.Count -gt 0) {
+                $baseRevision = [Math]::Max(([version]$image.Version).Revision, [int]$image.SPBuild)
+                $releaseIndex = Get-CbsGuestReleaseIndex -Identity $Identity -Run $Run
+                $plan = Get-CbsDonorUpdatePlan -Payloads $pending -Identity $Identity -ReleaseIndex $releaseIndex -BaseRevision $baseRevision
+                $prerequisiteChecked = $false
+                $currentRevision = $baseRevision
+                foreach ($step in @($plan.Exact) + @($plan.Fallback)) {
+                    if ($pending.Count -eq 0) { break }
+                    if ($step.Revision -le $currentRevision) { continue }
+                    $isExact = $step.Kb -in $plan.Exact.Kb
+                    if ($isExact -and $step.Kb -notin $pending.Kb) { continue }
+                    $update = Get-CbsDonorPackage -Kb $step.Kb -Identity $Identity -Architecture $Architecture -Run $Run
+                    if (-not $update) { continue }
+                    if (-not $prerequisiteChecked) {
+                        $prerequisiteChecked = $true
+                        $ssu = Get-CbsDonorPrerequisiteKb -Identity $Identity -Architecture $Architecture
+                        if ($ssu) {
+                            $package = Get-CbsDonorPackage -Kb $ssu -Identity $Identity -Architecture $Architecture -Run $Run -ServicingStack
+                            if (-not $package) { throw "Required donor servicing-stack update $ssu is unavailable." }
+                            $result = Invoke-CbsDonorDism -Description "DISM service clean donor with $ssu" -LogPath (Join-Path $LogDirectory "donor-$ssu.log") -Scratch $dismScratch `
+                                -Arguments @("/Image:$donor", '/Add-Package', "/PackagePath:$package")
+                            if (-not $result.Success -and $result.ExitCode -ne [int]0x800f081e) {
+                                throw "Could not service the donor with prerequisite $ssu (DISM exit $($result.ExitCode))."
+                            }
+                        }
+                    }
+                    if (-not $isExact) { Write-Host "Trying $($step.Kb) on the donor; only unchanged exact component identities will be used." -ForegroundColor Cyan }
+                    $updated = Invoke-CbsDonorDism -Description "DISM service clean donor with $($step.Kb)" -LogPath (Join-Path $LogDirectory "donor-$($step.Kb).log") -Scratch $dismScratch `
+                        -Arguments @("/Image:$donor", '/Add-Package', "/PackagePath:$update")
+                    if (-not $updated.Success) {
+                        Write-Warning "Could not apply $($step.Kb) to the donor (DISM exit $($updated.ExitCode))."
+                        continue
+                    }
+                    $currentRevision = $step.Revision
+                    $found = @(Copy-CbsDonorPayloads -Payloads $pending -WindowsRoot $windows -StagePath $stage)
+                    $pending = @($pending | Where-Object { $_.Key -notin $found })
+                    if (-not $isExact) { break }
+                }
+            }
+        }
+        catch { Write-Warning "Automatic donor creation could not continue: $(Get-InnermostExceptionMessage $_.Exception)" }
+        finally {
+            if ($Run.DonorMountActive) {
+                try {
+                    $discarded = Invoke-CbsDonorDism -Description 'DISM discard disposable donor image' -LogPath (Join-Path $LogDirectory 'donor-discard.log') -Scratch $dismScratch `
+                        -Arguments @('/Unmount-Image', "/MountDir:$donor", '/Discard')
+                    if ($discarded.Success) { $Run.DonorMountActive = $false }
+                    else { Write-Warning "Donor image could not be dismounted; its scratch path will be retained: $donor" }
+                }
+                catch { Write-Warning "Donor dismount failed; its scratch path will be retained: $donor" }
+            }
+            if ($iso) { Dismount-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue | Out-Null }
+        }
+        $added = @($Source.Unresolved).Count - $pending.Count
+        Write-Host "Donor yielded $added exact payload(s); $($pending.Count) remain unavailable." -ForegroundColor Cyan
+        return [pscustomobject]@{
+            Path = if ($added -gt 0) { $stage } else { $Source.Path }
+            Staged = $Source.Staged + $added
+            Unresolved = $pending
+        }
+    }
+
+    function New-CbsRepairSource {
+        param([object[]]$Payloads, $Identity, [string]$Architecture, [hashtable]$Run)
+        $product = Get-UpdateCatalogProductPattern -Build $Identity.Build -InstallationType $Identity.InstallationType
+        if (-not $product) { throw "No automatic Catalog product mapping for Windows build $($Identity.Build). Use -RepairSource with matching media." }
+        $candidates = @{}
+        $ambiguous = @{}
+        foreach ($group in ($Payloads | Where-Object Kb | Group-Object Kb | Sort-Object Name)) {
+            Write-Host "  $($group.Name): $($group.Count) requested component payload(s)" -ForegroundColor Cyan
+            $package = Get-RepairUpdatePackage -Kb $group.Name -ProductPattern $product -ArchitectureLabel $Architecture -Run $Run -ForComponentStore
+            if (-not $package) { continue }
+
+            $expected = @{}
+            foreach ($item in $group.Group) { $expected[$item.Key] = $true }
+            $names = @($group.Group.File | Sort-Object -Unique)
+            $expanded = Expand-RepairUpdatePayload -PackagePath $package -FileNames $names -WorkDir $Run.WorkDir -FullFilesOnly
+            if ($expanded.Outcome -ne 'Found') {
+                Write-Warning "  $($group.Name): $($expanded.Outcome) $($expanded.Detail)"
+                continue
+            }
+            foreach ($copy in $expanded.Files) {
+                $key = "$($copy.Component)\$([System.IO.Path]::GetFileName($copy.Path))"
+                if (-not $copy.IsFullFile -or -not $expected.ContainsKey($key)) { continue }
+                if ($copy.Kind -eq 'NullDelta' -and (Test-MicrosoftSignature -FilePath $copy.Path).TrustState -ne 'ValidMicrosoft') { continue }
+                if ($candidates.ContainsKey($key) -and
+                    (Get-FileHash -LiteralPath $copy.Path -ErrorAction Stop).Hash -ne
+                    (Get-FileHash -LiteralPath $candidates[$key] -ErrorAction Stop).Hash) {
+                    $ambiguous[$key] = $true
+                    continue
+                }
+                $candidates[$key] = $copy.Path
+            }
+        }
+        $source = ''
+        $staged = 0
+        $unresolved = New-Object System.Collections.Generic.List[object]
+        foreach ($item in $Payloads) {
+            if (-not $candidates.ContainsKey($item.Key) -or $ambiguous.ContainsKey($item.Key)) {
+                Write-Verbose "No unambiguous source for $($item.Key)."
+                $unresolved.Add($item)
+                continue
+            }
+            if (-not $source) { $source = Join-Path $Run.WorkDir 'Source' }
+            # Offline CBS looks up the file under its exact WinSxS component directory.
+            $destination = Join-Path $source "WinSxS\$($item.Component)"
+            $null = New-Item -ItemType Directory -Path $destination -Force -ErrorAction Stop
+            Copy-Item -LiteralPath $candidates[$item.Key] -Destination (Join-Path $destination $item.File) -ErrorAction Stop
+            $staged++
+        }
+        return [pscustomobject]@{ Path = $source; Staged = $staged; Unresolved = $unresolved.ToArray() }
+    }
+
+    function Invoke-CbsDismHealth {
+        param(
+            [ValidateSet('RestoreHealth', 'ScanHealth')][string]$Operation,
+            [string]$LogPath, [string[]]$Sources = @(),
+            [string]$Image = $script:WinDriveLetter, [string]$ScratchDir = 'C:\Temp'
+        )
+        $imageRoot = $Image.TrimEnd('\') + '\'
+        $guestLog = Join-Path $imageRoot 'Windows\Logs\CBS\CBS.log'
+        $cursor = Get-CbsLogSegment -Path $guestLog
+        $arguments = @("/Image:$imageRoot", '/Cleanup-Image', "/$Operation", "/ScratchDir:$ScratchDir", "/LogPath:$LogPath", '/LogLevel:4')
+        if ($Operation -eq 'RestoreHealth') {
+            $arguments += '/LimitAccess'
+            $arguments += @($Sources | Where-Object { $_ } | ForEach-Object { "/Source:$_" })
+        }
+        $result = Invoke-NativeCommandLogged -Description "DISM $Operation (automatic source)" -Details @{
+            Image = $Image; LogPath = $LogPath; RepairSources = $Sources
+        } -ScriptBlock { & dism.exe @arguments }
+        $result.Output | Where-Object { $_ -notmatch '^\s*\[[= ]*\d+(?:\.\d+)?%[= ]*\]' } | Out-Host
+        # Offline CBS can write to the dedicated native log instead of the guest log.
+        $logParts = @("$LogPath.bak", $LogPath) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+        $text = ($logParts | ForEach-Object { Get-Content -LiteralPath $_ -Raw -ErrorAction Stop }) -join "`n"
+        $report = ConvertFrom-CbsPayloadScan -Text $text
+        if (-not $report -or ($report.Total - $report.Repaired) -gt ($report.Payloads.Count + $report.Metadata.Count)) {
+            $guestReport = ConvertFrom-CbsPayloadScan -Text (Get-CbsLogSegment -Path $guestLog -Cursor $cursor)
+            if ($guestReport -and -not $report) { $report = $guestReport }
+            elseif ($guestReport -and $guestReport.Total -eq $report.Total -and $guestReport.Repaired -eq $report.Repaired) {
+                $report.Payloads = @(@($report.Payloads) + @($guestReport.Payloads) | Sort-Object Key -Unique)
+                $report.Metadata = @(@($report.Metadata) + @($guestReport.Metadata) | Sort-Object Key -Unique)
+            }
+        }
+        return [pscustomobject]@{
+            Result = $result
+            Report = $report
+            Success = $result.Success -and (-not $report -or -not $report.OperationResult -or $report.OperationResult -match '^0x0+$')
+        }
+    }
+
+    function Invoke-CbsAutoRepair {
+        param([string]$BaseSource = '')
+        $winRoot = Join-Path $script:WinDriveLetter 'Windows'
+        $run = @{ DownloadedMsu = @{}; CatalogFailure = @{}; Connectivity = $null; WorkDir = ''; DonorWorkDir = '' }
+        if (-not (Test-Path -LiteralPath 'C:\Temp')) { $null = New-Item -ItemType Directory -Path 'C:\Temp' -Force -ErrorAction Stop }
+        $scratch = Get-SystemFileScratchRoot -RequiredBytes 50MB -ExcludeDiskNumbers @($script:DiskNumber)
+        if (-not $scratch -or -not $scratch.Sufficient) { throw 'No usable rescue-host scratch volume for offline CBS diagnostics.' }
+        $logDir = Join-Path $scratch.Root ('RepairAzVMDisk-cbs-log-' + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $logDir -ErrorAction Stop
+        $keepLogs = $true
+        try {
+            Write-Host 'Running offline DISM RestoreHealth before looking for missing payloads...' -ForegroundColor Cyan
+            $first = Invoke-CbsDismHealth -Operation RestoreHealth -LogPath (Join-Path $logDir 'initial-restore.log') -Sources @($BaseSource)
+            $before = $first.Report
+            if ($first.Success -and $before -and $before.Total -eq 0) {
+                Write-Host 'CBS reports no component store corruption. No updates downloaded.' -ForegroundColor Green
+                $keepLogs = $false
+                return
+            }
+            $restore = $first.Result
+            $repairSucceeded = $first.Success
+            if (-not $repairSucceeded) {
+                $exitResult = '0x{0:x8}' -f [int]$restore.ExitCode
+                $missingSourceCodes = @('0x800f081f', '0x800f0906', '0x800f0915')
+                $metadataErrors = @('0x80073712', '0x800f0831')
+                $metadataFailure = $before -and $before.Metadata.Count -and
+                    ($exitResult -in $metadataErrors -or $before.OperationResult -in $metadataErrors)
+                if ($exitResult -notin $missingSourceCodes -and -not ($before -and $before.OperationResult -in $missingSourceCodes) -and -not $metadataFailure) {
+                    throw "Offline RestoreHealth failed before source discovery ($exitResult). Review DISM/CBS before trying another source."
+                }
+                if (-not $before -or ($before.Payloads.Count + $before.Metadata.Count) -eq 0) {
+                    throw 'CBS reported missing repair content but no exact unrepaired file identities. Review the retained trace or use -RepairSource with matching media.'
+                }
+                $identity = Get-GuestOsIdentity
+                $guestArchitecture = Get-OfflineGuestProcessorArchitecture
+                if ($identity.Build -notmatch '^\d{4,5}$' -or -not $identity.InstallationType -or $guestArchitecture -notin @('AMD64', 'ARM64', 'x86')) {
+                    throw 'Could not identify the offline Windows build, installation type and architecture. Use a matching explicit -RepairSource.'
+                }
+                $arch = Get-UpdateCatalogArchitectureLabel -Architecture $guestArchitecture
+                $metadata = @($before.Metadata)
+                foreach ($entry in $before.Metadata) {
+                    if ($entry.Name -notmatch '\.(mum|cat)$') { continue }
+                    $other = if ($Matches[1] -eq 'mum') { 'cat' } else { 'mum' }
+                    $name = $entry.Name -replace '\.(mum|cat)$', ".$other"
+                    if ($name -notin $metadata.Key) {
+                        $metadata += [pscustomobject]@{ Key = $name; Name = $name; Version = $entry.Version; Kb = '' }
+                    }
+                }
+                $wanted = @($before.Payloads) + $metadata
+                Set-CbsRepairPayloadKb -Payloads $wanted -Identity $identity -WinRoot $winRoot -Architecture $arch -Run $run
+                $unmapped = @($before.Payloads | Where-Object { -not $_.Kb })
+                if ($unmapped.Count -gt 0) {
+                    $versions = @($unmapped.Version | Sort-Object -Unique)
+                    Write-Warning "$($unmapped.Count) payload(s) had no exact KB mapping. Component versions (first 12): $(($versions | Select-Object -First 12) -join ', ')"
+                }
+                $source = if ($before.Payloads.Count) {
+                    New-CbsRepairSource -Payloads $before.Payloads -Identity $identity -Architecture $arch -Run $run
+                } else { [pscustomobject]@{ Path = ''; Staged = 0; Unresolved = @() } }
+                $source = [pscustomobject]@{
+                    Path = $source.Path; Staged = $source.Staged
+                    Unresolved = @($source.Unresolved | Where-Object { $_ }) + $metadata
+                }
+                if (@($source.Unresolved | Where-Object { $_ }).Count -gt 0) {
+                    $source = New-CbsDonorRepairSource -Source $source -Identity $identity -Architecture $arch -BaseSource $BaseSource -Run $run -LogDirectory $logDir
+                }
+                $remaining = $before.Total - $before.Repaired
+                Write-Host "Staged $($source.Staged) of $($wanted.Count) exact repair files; CBS reported $remaining remaining corruption(s)." -ForegroundColor Cyan
+                if (-not $source.Path) {
+                    throw 'No exact, usable repair files were staged. Retry with -AutoRepairSource and -RepairSource pointing to a matching serviced image or mounted Windows folder.'
+                }
+                if ($source.Staged -lt $remaining) {
+                    Write-Warning 'The staged source is partial. Unavailable exact versions may still require a matching serviced Windows image.'
+                }
+                $retry = Invoke-CbsDismHealth -Operation RestoreHealth -LogPath (Join-Path $logDir 'source-restore.log') -Sources @($source.Path, $BaseSource)
+                $restore = $retry.Result
+                $repairSucceeded = $retry.Success
+            }
+            $verification = Invoke-CbsDismHealth -Operation ScanHealth -LogPath (Join-Path $logDir 'verify-scan.log')
+            $after = $verification.Report
+            if ($after) { Write-Host "CBS verification: $($after.Total) corruption(s) remaining." -ForegroundColor Cyan }
+            if (-not $repairSucceeded -or -not $verification.Success -or -not $after -or $after.Total -ne 0) {
+                throw "The store repair did not complete successfully (RestoreHealth exit $($restore.ExitCode)). Use -RepairSource with matching serviced media for any remaining corruption."
+            }
+            Write-Host 'Component store repair verified by a fresh DISM scan.' -ForegroundColor Green
+            $keepLogs = $false
+        }
+        finally {
+            if ($run.WorkDir -and (Test-Path -LiteralPath $run.WorkDir -PathType Container)) {
+                Remove-Item -LiteralPath $run.WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if ($run.DonorWorkDir -and -not $run.DonorMountActive -and (Test-Path -LiteralPath $run.DonorWorkDir -PathType Container)) {
+                Remove-Item -LiteralPath $run.DonorWorkDir -Recurse -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $run.DonorWorkDir) { Write-Warning "Donor scratch could not be fully removed: $($run.DonorWorkDir)" }
+            }
+            if ($keepLogs) { Write-Warning "Offline DISM/CBS traces retained at $logDir" }
+            else { Remove-Item -LiteralPath $logDir -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
     function AnalyzeComponentStore {
         Write-Host "Analyzing component store integrity from offline CBS log..." -ForegroundColor Yellow
+
+        $updateMissing = @(Get-CbsMissingUpdateContent -WindowsRoot (Join-Path $script:WinDriveLetter 'Windows'))
+        foreach ($group in ($updateMissing | Group-Object Kb)) {
+            Write-Warning "$($group.Name): $($group.Count) file(s) requested by update servicing are missing, independent of ScanHealth."
+            foreach ($item in ($group.Group | Select-Object -First 12)) { Write-Host "  $($item.RelativePath)" -ForegroundColor Yellow }
+            Write-Host 'Use -RepairServicingUpdate with the original target MSU and -ServicingSource with matching signed CABs.' -ForegroundColor Cyan
+        }
 
         $cbsLogPath = Join-Path $script:WinDriveLetter 'Windows\Logs\CBS\CBS.log'
         if (-not (Test-Path $cbsLogPath)) {
@@ -26096,6 +27361,12 @@ Use this when stale proxy/PAC settings prevent WinRM/RDP reachability after migr
 
         Write-Host "Parsing CBS.log for corruption entries..." -ForegroundColor Cyan
         $cbsContent = Get-Content $cbsLogPath -ErrorAction SilentlyContinue
+        $latestScan = ConvertFrom-CbsPayloadScan -Text (($cbsContent | Select-Object -Last 20000) -join "`n")
+        if ($latestScan -and $latestScan.Metadata.Count) {
+            Write-Warning "Latest CBS scan identifies $($latestScan.Metadata.Count) unresolved component manifest(s) or package metadata file(s)."
+            foreach ($item in ($latestScan.Metadata | Select-Object -First 12)) { Write-Host "  $($item.Name)" -ForegroundColor Yellow }
+            Write-Host 'Use -RepairComponentStore -AutoRepairSource to source exact matching metadata without installing an update.' -ForegroundColor Cyan
+        }
 
         # Pattern 1: CSI Payload Corrupt lines
         # Format: (p)   CSI Payload Corrupt   (n)   <arch>_<component>_<version>\<file>
@@ -26129,6 +27400,7 @@ Use this when stale proxy/PAC settings prevent WinRM/RDP reachability after migr
         }
 
         if ($corruptPayloads.Count -eq 0) {
+            if ($latestScan -and $latestScan.Metadata.Count) { return }
             # Also check for ScanHealth summary
             $scanResult = $cbsContent | Where-Object { $_ -match 'Total Detected Corruption:\s+(\d+)' }
             if ($scanResult -and $Matches[1] -eq '0') {
@@ -26215,10 +27487,12 @@ Use this when stale proxy/PAC settings prevent WinRM/RDP reachability after migr
 
         Write-Host ""
         Write-Host "=== How to Repair ===" -ForegroundColor Cyan
+        $scriptName = if ($PSCommandPath) { Split-Path -Leaf $PSCommandPath } else { 'RepairVM.ps1' }
+        Write-Host "Automatic payload source: .\$scriptName -DiskNumber $($script:DiskNumber) -RepairComponentStore -AutoRepairSource" -ForegroundColor Green
+        Write-Host "If automatic sourcing is incomplete, use a matching serviced Windows image." -ForegroundColor DarkGray
         Write-Host "1. Download the cumulative update (.msu) for build $fullBuild from the Microsoft Update Catalog" -ForegroundColor White
         Write-Host "   (use the search links above or search for the build number)" -ForegroundColor DarkGray
         Write-Host "2. Run:" -ForegroundColor White
-        $scriptName = if ($PSCommandPath) { Split-Path -Leaf $PSCommandPath } else { 'RepairVM.ps1' }
         Write-Host "   .\$scriptName -DiskNumber $($script:DiskNumber) -RepairComponentStore -RepairSource <path-to-downloaded.msu>" -ForegroundColor Green
         Write-Host "3. Alternatively, use a matching install.wim or .iso as source:" -ForegroundColor White
         Write-Host "   .\$scriptName -DiskNumber $($script:DiskNumber) -RepairComponentStore -RepairSource <path-to-install.wim>" -ForegroundColor Green
@@ -27660,6 +28934,10 @@ No destructive file or registry cleanup is performed.
             [int]$EspSlot = 0,
             [switch]$RepairComponentStore,
             [string]$RepairSource = '',
+            [switch]$AutoRepairSource,
+            [string]$RepairServicingUpdate = '',
+            [string[]]$ServicingSource = @(),
+            [string[]]$ServicingCheckpoint = @(),
             [string]$RepairSystemFileSource = '',
             [switch]$SkipOfflineSfc,
             [int]$RepairSystemFileDonorDisk = -1,
@@ -27914,7 +29192,13 @@ PARAMETERS:
 
 --- DISK & FILESYSTEM ---------------------------------------------------------
   -RepairComponentStore   Run DISM ScanHealth + RestoreHealth on the component store
+  -RepairServicingUpdate  Retry a failed offline update from its original Microsoft-signed MSU
+    -ServicingSource      Signed donor CAB(s) or folder(s) supplying exact CBS files (required)
+    -ServicingCheckpoint Signed prerequisite checkpoint MSU(s), if required for the update
     -RepairSource <path>     (sub-option) .wim, .iso, .msu, or .cab to use as repair source
+    -AutoRepairSource        (sub-option) Stage exact CBS payloads from Microsoft Update Catalog.
+                              If needed, build and service a disposable donor from official x64 Server media.
+                              Optionally provide -RepairSource (image or folder) for DISM to try first.
   -FixFileSystem         Run chkdsk on the Windows partition
     -DriveLetter <letter>    (sub-option) target a specific drive letter instead of the auto-detected Windows partition
   -FixNtfsAttributeList  Repair NTFS metafile attribute list entries whose name offset is 0x1c instead of
@@ -28105,7 +29389,7 @@ AVAILABLE DISKS:
         # Initialize logging and target (resolve VM/disk, bring disk online, detect partitions)
         # Determine if any write/repair action was requested (exclude pure read-only switches)
         $readOnlySwitches = @('SysCheck', 'CheckDiskHealth', 'ScanNetBindings', 'CheckRDPPolicies', 'CollectEventLogs', 'CollectCrashDumps', 'ShowLastSession', 'GetServicesReport', 'GetCatalogStoreReport', 'GetAppLockerReport', 'ListInstalledUpdates', 'ListStartupPrograms', 'AnalyzeCriticalBootFiles', 'AnalyzeSyntheticDrivers', 'AnalyzeProxyState', 'GetBootPathReport', 'AnalyzeBcdConsistency', 'AnalyzeComponentStore', 'AnalyzeServicingState',         'AnalyzeRecentChanges', 'AnalyzeDomainTrustState', 'GetUefiBootEntry')
-                $hasRepairAction = $PSBoundParameters.Keys | Where-Object { $readOnlySwitches -notcontains $_ -and $_ -notin @('VMName', 'DiskNumber', 'Force', 'LeaveDiskOnline', 'DriveLetter', 'RepairSource', 'CodeIntegrityPolicySourcePath', 'AppControlPolicyId', 'AppControlPolicyReplacementPath', 'AllCustomPolicies', 'EspGuid', 'EspSlot', 'RepairSystemFileSource', 'SkipOfflineSfc', 'RepairSystemFileDonorDisk', 'RepairSystemFileMsu', 'SkipMsuDownload', 'AllowSystemFileDowngrade', 'IncludeServices', 'IssuesOnly', 'BootOnly', 'RDPOnly', 'ConnectivityOnly', 'UpdateOnly', 'SecurityOnly', 'SaveOutput', 'KeepDefaultFilters', 'DriverStartType', 'RecentChangeDays', 'LoadHive', 'UnloadHive', 'TransactionLogScope') }
+                $hasRepairAction = $PSBoundParameters.Keys | Where-Object { $readOnlySwitches -notcontains $_ -and $_ -notin @('VMName', 'DiskNumber', 'Force', 'LeaveDiskOnline', 'DriveLetter', 'RepairSource', 'AutoRepairSource', 'ServicingSource', 'ServicingCheckpoint', 'CodeIntegrityPolicySourcePath', 'AppControlPolicyId', 'AppControlPolicyReplacementPath', 'AllCustomPolicies', 'EspGuid', 'EspSlot', 'RepairSystemFileSource', 'SkipOfflineSfc', 'RepairSystemFileDonorDisk', 'RepairSystemFileMsu', 'SkipMsuDownload', 'AllowSystemFileDowngrade', 'IncludeServices', 'IssuesOnly', 'BootOnly', 'RDPOnly', 'ConnectivityOnly', 'UpdateOnly', 'SecurityOnly', 'SaveOutput', 'KeepDefaultFilters', 'DriverStartType', 'RecentChangeDays', 'LoadHive', 'UnloadHive', 'TransactionLogScope') }
         if ($hasRepairAction) {
             Write-Host "  Tip: if you haven't already, a VM snapshot or disk backup before making changes is always a safe starting point." -ForegroundColor DarkGray
             Write-Host ""
@@ -28133,7 +29417,8 @@ AVAILABLE DISKS:
             if ($RecreateBootPartition) { RecreateBootPartition }
             if ($FixUefiBootEntry) { FixUefiBootEntry -EspGuid $EspGuid -EspSlot $EspSlot }
             if ($GetUefiBootEntry) { GetUefiBootEntry }
-            if ($RepairComponentStore) { RunDismHealth -RepairSource $RepairSource }
+            if ($RepairComponentStore) { RunDismHealth -RepairSource $RepairSource -AutoRepairSource:$AutoRepairSource }
+            if ($RepairServicingUpdate) { RepairOfflineServicingUpdate -Update $RepairServicingUpdate -Source $ServicingSource -Checkpoint $ServicingCheckpoint }
             if ($AnalyzeComponentStore) { AnalyzeComponentStore }
             if ($RunSFC) { RunSFC }
             if ($TryLKGC) { SetLKGC }
